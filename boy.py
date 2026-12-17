@@ -16,7 +16,6 @@ OMDB_API_KEY = os.getenv("OMDB_API_KEY")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# يحفظ آخر شاشة ظاهرة لكل محادثة
 ACTIVE_MESSAGES = {}
 SEARCH_MODE = {}
 LAST_SEARCH = {}
@@ -32,8 +31,6 @@ ARABIC_NAMES = {
     "Dune": "ديون",
 }
 
-# أضف تقييمات Letterboxd هنا يدوياً عند توفرها
-# مثال: "interstellar": "8.6/10",
 LETTERBOXD_RATINGS = {}
 
 TOP50_FILMS = [
@@ -89,9 +86,63 @@ TOP50_FILMS = [
     "Whiplash"
 ]
 
+TOP50_SHOWS = [
+    "Breaking Bad",
+    "Planet Earth II",
+    "Planet Earth",
+    "Band of Brothers",
+    "Chernobyl",
+    "Avatar: The Last Airbender",
+    "The Wire",
+    "The Sopranos",
+    "Blue Planet II",
+    "Cosmos: A Spacetime Odyssey",
+    "Cosmos",
+    "Our Planet",
+    "Game of Thrones",
+    "Bluey",
+    "The World at War",
+    "Attack on Titan",
+    "Fullmetal Alchemist: Brotherhood",
+    "Life",
+    "The Last Dance",
+    "The Twilight Zone",
+    "The Vietnam War",
+    "Rick and Morty",
+    "Better Call Saul",
+    "Batman: The Animated Series",
+    "Sherlock",
+    "The Office",
+    "Arcane",
+    "The Blue Planet",
+    "Clarkson's Farm",
+    "Hunter x Hunter",
+    "Scam 1992: The Harshad Mehta Story",
+    "Frozen Planet",
+    "Only Fools and Horses",
+    "Human Planet",
+    "The Beatles Anthology",
+    "The Civil War",
+    "Dexter: Resurrection",
+    "Gravity Falls",
+    "As If",
+    "The Pitt",
+    "Firefly",
+    "Death Note",
+    "Taskmaster",
+    "Frieren: Beyond Journey's End",
+    "Nathan for You",
+    "The Beatles: Get Back",
+    "Seinfeld",
+    "Cowboy Bebop",
+    "True Detective",
+    "Dekalog"
+]
+
 
 def api_request(url, data=None, headers=None):
     body = None
+
     if data is not None:
         body = json.dumps(data).encode("utf-8")
 
@@ -123,7 +174,7 @@ def tmdb(path, params=None):
     return api_request(url)
 
 
-def send_message(chat_id, text, keyboard=None, reply_markup=None):
+def send_message(chat_id, text, keyboard=None):
     data = {
         "chat_id": chat_id,
         "text": text,
@@ -132,8 +183,6 @@ def send_message(chat_id, text, keyboard=None, reply_markup=None):
 
     if keyboard:
         data["reply_markup"] = keyboard
-    elif reply_markup:
-        data["reply_markup"] = reply_markup
 
     result = telegram("sendMessage", data)
     message_id = result.get("result", {}).get("message_id")
@@ -198,7 +247,9 @@ def get_arabic_name(title, media_type, item_id):
             f"{category}/{item_id}",
             {"language": "ar-SA"}
         )
+
         return data.get("title") or data.get("name") or title
+
     except Exception:
         return title
 
@@ -234,6 +285,7 @@ def get_imdb_rating(category, item_id):
         external = tmdb(
             f"{category}/{item_id}/external_ids"
         )
+
         imdb_id = external.get("imdb_id")
 
         if not imdb_id:
@@ -265,6 +317,7 @@ def get_letterboxd_rating(title):
 
 def show_results(chat_id, query):
     LAST_SEARCH[chat_id] = query
+
     results = search_movies(query)
 
     if not results:
@@ -327,6 +380,27 @@ def show_top50(chat_id):
     )
 
 
+def show_top50_tv(chat_id):
+    buttons = []
+
+    for index, title in enumerate(TOP50_SHOWS):
+        buttons.append([{
+            "text": f"{index + 1}. {title}",
+            "callback_data": f"tv50:{index}"
+        }])
+
+    buttons.append([{
+        "text": "🔙 القائمة الرئيسية",
+        "callback_data": "main_menu"
+    }])
+
+    replace_screen(
+        chat_id,
+        "🔥 <b>أفضل 50 مسلسل على IMDb</b>\n\nاختر المسلسل:",
+        {"inline_keyboard": buttons}
+    )
+
+
 def show_details(chat_id, media_type, item_id, origin="top50"):
     category = "movie" if media_type == "movie" else "tv"
 
@@ -380,7 +454,12 @@ def show_details(chat_id, media_type, item_id, origin="top50"):
         f"{html.escape(overview[:500])}"
     )
 
-    if origin == "top50":
+    if origin == "top50tv":
+        back_button = {
+            "text": "🔙 رجوع لأفضل 50 مسلسل",
+            "callback_data": "back_top50tv"
+        }
+    elif origin == "top50":
         back_button = {
             "text": "🔙 رجوع لأفضل 50 فيلم",
             "callback_data": "back_top50"
@@ -413,6 +492,7 @@ def show_details(chat_id, media_type, item_id, origin="top50"):
         })
 
         message_id = result.get("result", {}).get("message_id")
+
         if message_id:
             ACTIVE_MESSAGES[chat_id] = message_id
 
@@ -422,7 +502,6 @@ def show_details(chat_id, media_type, item_id, origin="top50"):
 
 def show_top50_film(chat_id, index):
     if index < 0 or index >= len(TOP50_FILMS):
-        replace_screen(chat_id, "الفيلم غير موجود.")
         return
 
     title = TOP50_FILMS[index]
@@ -453,6 +532,39 @@ def show_top50_film(chat_id, index):
     )
 
     show_details(chat_id, "movie", match["id"], "top50")
+
+
+def show_top50_tv_item(chat_id, index):
+    if index < 0 or index >= len(TOP50_SHOWS):
+        return
+
+    title = TOP50_SHOWS[index]
+
+    results = tmdb("search/tv", {
+        "query": title,
+        "language": "en-US"
+    }).get("results", [])
+
+    if not results:
+        replace_screen(
+            chat_id,
+            f"ما قدرت ألقى بيانات {html.escape(title)}.",
+            {"inline_keyboard": [[{
+                "text": "🔙 رجوع لأفضل 50 مسلسل",
+                "callback_data": "back_top50tv"
+            }]]}
+        )
+        return
+
+    match = next(
+        (
+            item for item in results
+            if item.get("name", "").lower() == title.lower()
+        ),
+        results[0]
+    )
+
+    show_details(chat_id, "tv", match["id"], "top50tv")
 
 
 def show_main_menu(chat_id):
@@ -488,6 +600,7 @@ def handle_message(message):
     if text == "🔎 بحث":
         delete_active(chat_id)
         SEARCH_MODE[chat_id] = True
+
         send_message(
             chat_id,
             "🔎 اكتب اسم الفيلم أو المسلسل."
@@ -501,14 +614,12 @@ def handle_message(message):
 
     if text == "🔥 أفضل 50 مسلسل":
         SEARCH_MODE[chat_id] = False
-        replace_screen(
-            chat_id,
-            "قائمة أفضل 50 مسلسل قيد التجهيز."
-        )
+        show_top50_tv(chat_id)
         return
 
     if text == "✨ شاهد الحصري!":
         SEARCH_MODE[chat_id] = False
+
         replace_screen(
             chat_id,
             "قائمة شاهد الحصري قيد التجهيز."
@@ -517,6 +628,7 @@ def handle_message(message):
 
     if text == "📩 اقتراح / مشكلة":
         SEARCH_MODE[chat_id] = False
+
         replace_screen(
             chat_id,
             "للتواصل مع صاحب البوت: @imshayin"
@@ -529,7 +641,6 @@ def handle_message(message):
     if SEARCH_MODE.get(chat_id):
         SEARCH_MODE[chat_id] = False
 
-        # حذف رسالة طلب البحث ورسالة المستخدم
         delete_active(chat_id)
         delete_message(chat_id, message["message_id"])
 
@@ -539,8 +650,10 @@ def handle_message(message):
 
         try:
             show_results(chat_id, text)
+
         except Exception as error:
             print("Search error:", error)
+
             replace_screen(
                 chat_id,
                 "حدث خطأ أثناء البحث. حاول مرة ثانية."
@@ -580,6 +693,7 @@ def webhook():
 
             if data.startswith("select:"):
                 _, media_type, item_id = data.split(":")
+
                 show_details(
                     chat_id,
                     media_type,
@@ -591,24 +705,40 @@ def webhook():
                 index = int(data.split(":")[1])
                 show_top50_film(chat_id, index)
 
+            elif data.startswith("tv50:"):
+                index = int(data.split(":")[1])
+                show_top50_tv_item(chat_id, index)
+
             elif data == "back_top50":
                 delete_active(chat_id)
                 show_top50(chat_id)
 
+            elif data == "back_top50tv":
+                delete_active(chat_id)
+                show_top50_tv(chat_id)
+
             elif data == "back_search":
                 delete_active(chat_id)
+
                 query = LAST_SEARCH.get(chat_id)
 
                 if query:
                     show_results(chat_id, query)
                 else:
                     SEARCH_MODE[chat_id] = True
-                    send_message(chat_id, "اكتب اسم الفيلم أو المسلسل.")
+                    send_message(
+                        chat_id,
+                        "اكتب اسم الفيلم أو المسلسل."
+                    )
 
             elif data == "search_again":
                 delete_active(chat_id)
                 SEARCH_MODE[chat_id] = True
-                send_message(chat_id, "اكتب اسم الفيلم أو المسلسل.")
+
+                send_message(
+                    chat_id,
+                    "اكتب اسم الفيلم أو المسلسل."
+                )
 
             elif data == "main_menu":
                 show_main_menu(chat_id)
