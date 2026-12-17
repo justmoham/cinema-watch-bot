@@ -15,7 +15,6 @@ TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# تعريبات صوتية مخصصة، تقدر تضيف أسماء جديدة هنا
 ARABIC_NAMES = {
     "Interstellar": "إنترستيلر",
     "Inception": "إنسبشن",
@@ -31,18 +30,21 @@ ARABIC_NAMES = {
 def telegram(method, data):
     url = f"{TELEGRAM_API}/{method}"
     body = json.dumps(data).encode("utf-8")
+
     req = urllib.request.Request(
         url,
         data=body,
         headers={"Content-Type": "application/json"}
     )
+
     with urllib.request.urlopen(req, timeout=25) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
 def tmdb(path, params=None):
-    params = params or {}
+    params = dict(params or {})
     params["api_key"] = TMDB_API_KEY
+
     url = f"https://api.themoviedb.org/3/{path}?"
     url += urllib.parse.urlencode(params)
 
@@ -56,8 +58,10 @@ def send_message(chat_id, text, keyboard=None):
         "text": text,
         "parse_mode": "HTML"
     }
+
     if keyboard:
         data["reply_markup"] = keyboard
+
     telegram("sendMessage", data)
 
 
@@ -88,9 +92,40 @@ def get_arabic_name(title, media_type, item_id):
             f"{category}/{item_id}",
             {"language": "ar-SA"}
         )
+
         return data.get("title") or data.get("name") or title
+
     except Exception:
         return title
+
+
+def get_arabic_poster(category, item_id):
+    try:
+        images = tmdb(
+            f"{category}/{item_id}/images",
+            {"include_image_language": "ar,en,null"}
+        )
+
+        posters = images.get("posters", [])
+
+        # الأولوية للبوستر العربي
+        for poster in posters:
+            if poster.get("iso_639_1") == "ar":
+                return poster.get("file_path")
+
+        # ثم البوستر الإنجليزي
+        for poster in posters:
+            if poster.get("iso_639_1") == "en":
+                return poster.get("file_path")
+
+        # ثم أي بوستر متاح
+        if posters:
+            return posters[0].get("file_path")
+
+    except Exception as error:
+        print("Poster error:", error)
+
+    return None
 
 
 def show_results(chat_id, query):
@@ -138,7 +173,12 @@ def show_details(chat_id, media_type, item_id):
         {"language": "ar-SA"}
     )
 
-    title = english.get("title") or english.get("name") or "Unknown"
+    title = (
+        english.get("title")
+        or english.get("name")
+        or "Unknown"
+    )
+
     arabic_title = ARABIC_NAMES.get(
         title,
         arabic.get("title") or arabic.get("name") or title
@@ -151,6 +191,7 @@ def show_details(chat_id, media_type, item_id):
     )
 
     rating = english.get("vote_average", 0)
+
     overview = (
         arabic.get("overview")
         or english.get("overview")
@@ -169,15 +210,20 @@ def show_details(chat_id, media_type, item_id):
         f"{html.escape(overview[:650])}"
     )
 
-    poster = english.get("poster_path")
+    poster_path = get_arabic_poster(category, item_id)
 
-    if poster:
+    if poster_path:
+        poster_url = (
+            "https://image.tmdb.org/t/p/w500" + poster_path
+        )
+
         telegram("sendPhoto", {
             "chat_id": chat_id,
-            "photo": f"https://image.tmdb.org/t/p/w500{poster}",
+            "photo": poster_url,
             "caption": caption[:1024],
             "parse_mode": "HTML"
         })
+
     else:
         send_message(chat_id, caption)
 
@@ -237,9 +283,13 @@ def handle_message(message):
 
     try:
         show_results(chat_id, text)
+
     except Exception as error:
         print("Search error:", error)
-        send_message(chat_id, "حدث خطأ أثناء البحث. حاول مرة ثانية.")
+        send_message(
+            chat_id,
+            "حدث خطأ أثناء البحث. حاول مرة ثانية."
+        )
 
 
 @app.route("/", methods=["GET"])
@@ -253,6 +303,7 @@ def webhook():
         received = request.headers.get(
             "X-Telegram-Bot-Api-Secret-Token"
         )
+
         if received != WEBHOOK_SECRET:
             return "Unauthorized", 403
 
@@ -274,7 +325,12 @@ def webhook():
             if data.startswith("select:"):
                 _, media_type, item_id = data.split(":")
                 chat_id = callback["message"]["chat"]["id"]
-                show_details(chat_id, media_type, int(item_id))
+
+                show_details(
+                    chat_id,
+                    media_type,
+                    int(item_id)
+                )
 
         except Exception as error:
             print("Callback error:", error)
@@ -292,5 +348,6 @@ if BOT_TOKEN and WEBHOOK_URL:
 
     try:
         telegram("setWebhook", webhook_data)
+
     except Exception as error:
         print("Webhook setup error:", error)
