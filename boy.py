@@ -1,11 +1,15 @@
 
 import os
 import json
-import time
 import urllib.request
-import urllib.parse
+from flask import Flask, request
 
-TOKEN = os.environ["BOT_TOKEN"]
+app = Flask(__name__)
+
+TOKEN = os.getenv("BOT_TOKEN", "")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
 API = f"https://api.telegram.org/bot{TOKEN}/"
 
 keyboard = {
@@ -18,73 +22,70 @@ keyboard = {
     "resize_keyboard": True
 }
 
+def telegram(method, data):
+    req = urllib.request.Request(
+        API + method,
+        data=json.dumps(data).encode(),
+        headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.loads(response.read())
+
 def send(chat_id, text, markup=None):
     data = {"chat_id": chat_id, "text": text}
     if markup:
         data["reply_markup"] = markup
+    telegram("sendMessage", data)
 
-    request = urllib.request.Request(
-        API + "sendMessage",
-        data=json.dumps(data).encode(),
-        headers={"Content-Type": "application/json"}
-    )
-    urllib.request.urlopen(request, timeout=20)
+@app.route("/")
+def home():
+    return "CINEMA WATCH BOT IS RUNNING"
 
-def main():
-    offset = None
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    if request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token"
+    ) != WEBHOOK_SECRET:
+        return "Unauthorized", 403
 
-    while True:
-        try:
-            params = {"timeout": 30}
-            if offset is not None:
-                params["offset"] = offset
+    update = request.get_json(silent=True) or {}
+    message = update.get("message", {})
+    text = message.get("text", "")
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
 
-            url = API + "getUpdates?" + urllib.parse.urlencode(params)
-            updates = json.loads(
-                urllib.request.urlopen(url, timeout=40).read()
-            )
+    if not chat_id or not text:
+        return {"ok": True}
 
-            for update in updates.get("result", []):
-                offset = update["update_id"] + 1
-                message = update.get("message")
+    if text == "/start":
+        send(
+            chat_id,
+            "مرحباً 🙋🏻، انت الان داخل بوت سينما واتش",
+            keyboard
+        )
 
-                if not message or "text" not in message:
-                    continue
+    elif text == "🔎 بحث":
+        send(chat_id, "اكتب اسم الفيلم أو المسلسل.")
 
-                chat_id = message["chat"]["id"]
-                text = message["text"]
+    elif text == "🔥 أفضل 50 فيلم":
+        send(chat_id, "قائمة أفضل 50 فيلم قيد التجهيز.")
 
-                if text == "/start":
-                    send(
-                        chat_id,
-                        "مرحباً 🙋🏻، انت الان داخل بوت سينما واتش 🎬",
-                        keyboard
-                    )
+    elif text == "🔥 أفضل 50 مسلسل":
+        send(chat_id, "قائمة أفضل 50 مسلسل قيد التجهيز.")
 
-                elif text == "🔎 بحث":
-                    send(chat_id, "اكتب اسم الفيلم أو المسلسل اللي تبحث عنه.")
+    elif text == "✨ شاهد الحصري!":
+        send(chat_id, "قائمة أحدث الأفلام قيد التجهيز.")
 
-                elif text == "🔥 أفضل 50 فيلم":
-                    send(chat_id, "قائمة أفضل 50 فيلم بنجهزها لك قريباً.")
+    elif text == "📩 اقتراح / مشكلة":
+        send(chat_id, "تواصل مع صاحب البوت:\n@imshayin")
 
-                elif text == "🔥 أفضل 50 مسلسل":
-                    send(chat_id, "قائمة أفضل 50 مسلسل بنجهزها لك قريباً.")
+    else:
+        send(chat_id, "اختر خدمة من القائمة الرئيسية.")
 
-                elif text == "✨ شاهد الحصري!":
-                    send(chat_id, "قائمة أحدث الأفلام بنجهزها لك قريباً.")
+    return {"ok": True}
 
-                elif text == "📩 اقتراح / مشكلة":
-                    send(
-                        chat_id,
-                        "للتواصل مع صاحب البوت:\n@imshayin"
-                    )
-
-                else:
-                    send(chat_id, "اختر خدمة من القائمة الرئيسية.")
-
-        except Exception as error:
-            print("Error:", error)
-            time.sleep(5)
-
-if __name__ == "__main__":
-    main()
+if TOKEN and WEBHOOK_URL and WEBHOOK_SECRET:
+    telegram("setWebhook", {
+        "url": WEBHOOK_URL.rstrip("/") + "/webhook",
+        "secret_token": WEBHOOK_SECRET
+    })
