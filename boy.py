@@ -26,6 +26,59 @@ ARABIC_NAMES = {
     "Dune": "ديون",
 }
 
+TOP50_FILMS = [
+    "Harakiri",
+    "The Human Condition III: A Soldier's Prayer",
+    "12 Angry Men",
+    "Come and See",
+    "High and Low",
+    "Seven Samurai",
+    "The Shawshank Redemption",
+    "The Godfather Part II",
+    "The Human Condition I: No Greater Love",
+    "City of God",
+    "The Lord of the Rings: The Return of the King",
+    "Schindler's List",
+    "Yi Yi",
+    "Cinema Paradiso",
+    "Ikiru",
+    "The Good, the Bad and the Ugly",
+    "Parasite",
+    "The Godfather",
+    "Ran",
+    "Le Trou",
+    "La Haine",
+    "Autumn Sonata",
+    "The Dark Knight",
+    "The Human Condition II: Road to Eternity",
+    "A Brighter Summer Day",
+    "Grave of the Fireflies",
+    "The End of Evangelion",
+    "The Battle of Algiers",
+    "I Am Cuba",
+    "The Cranes Are Flying",
+    "GoodFellas",
+    "Interstellar",
+    "There Will Be Blood",
+    "Incendies",
+    "La Bola Negra",
+    "It's a Wonderful Life",
+    "Woman in the Dunes",
+    "Paths of Glory",
+    "The Lord of the Rings: The Two Towers",
+    "Andrei Rublev",
+    "The Ascent",
+    "Sunset Boulevard",
+    "Apocalypse Now",
+    "Spirited Away",
+    "The Apartment",
+    "Portrait of a Lady on Fire",
+    "Tokyo Story",
+    "Lawrence of Arabia",
+    "Memories of Murder",
+    "Whiplash"
+]
+
 
 def telegram(method, data):
     url = f"{TELEGRAM_API}/{method}"
@@ -72,13 +125,10 @@ def search_movies(query):
         "include_adult": "false"
     })
 
-    results = []
-
-    for item in data.get("results", []):
-        if item.get("media_type") in ["movie", "tv"]:
-            results.append(item)
-
-    return results[:8]
+    return [
+        item for item in data.get("results", [])
+        if item.get("media_type") in ["movie", "tv"]
+    ][:8]
 
 
 def get_arabic_name(title, media_type, item_id):
@@ -108,17 +158,14 @@ def get_arabic_poster(category, item_id):
 
         posters = images.get("posters", [])
 
-        # الأولوية للبوستر العربي
         for poster in posters:
             if poster.get("iso_639_1") == "ar":
                 return poster.get("file_path")
 
-        # ثم البوستر الإنجليزي
         for poster in posters:
             if poster.get("iso_639_1") == "en":
                 return poster.get("file_path")
 
-        # ثم أي بوستر متاح
         if posters:
             return posters[0].get("file_path")
 
@@ -146,16 +193,31 @@ def show_results(chat_id, query):
             title, media_type, item_id
         )
 
-        label = f"{title} ({arabic_name})"
-
         buttons.append([{
-            "text": label[:60],
+            "text": f"{title} ({arabic_name})"[:60],
             "callback_data": f"select:{media_type}:{item_id}"
         }])
 
     send_message(
         chat_id,
         "🔎 <b>نتائج البحث:</b>\n\nاختر العمل اللي تبحث عنه:",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_top50(chat_id):
+    buttons = []
+
+    for index, title in enumerate(TOP50_FILMS):
+        buttons.append([{
+            "text": f"{index + 1}. {title}",
+            "callback_data": f"top50:{index}"
+        }])
+
+    send_message(
+        chat_id,
+        "🔥 <b>أفضل 50 فيلم على Letterboxd</b>\n\n"
+        "مرتبة حسب القائمة الرسمية. اختر الفيلم:",
         {"inline_keyboard": buttons}
     )
 
@@ -205,7 +267,7 @@ def show_details(chat_id, media_type, item_id):
         f"({html.escape(arabic_title)})\n\n"
         f"📌 النوع: {kind}\n"
         f"📅 سنة الإصدار: {html.escape(date[:4])}\n"
-        f"⭐ التقييم: {rating:.1f}/10\n\n"
+        f"⭐ تقييم TMDB: {rating:.1f}/10\n\n"
         f"📖 <b>القصة:</b>\n"
         f"{html.escape(overview[:650])}"
     )
@@ -226,6 +288,38 @@ def show_details(chat_id, media_type, item_id):
 
     else:
         send_message(chat_id, caption)
+
+
+def show_top50_film(chat_id, index):
+    if index < 0 or index >= len(TOP50_FILMS):
+        send_message(chat_id, "الفيلم غير موجود.")
+        return
+
+    title = TOP50_FILMS[index]
+
+    results = tmdb("search/movie", {
+        "query": title,
+        "language": "en-US",
+        "include_adult": "false"
+    }).get("results", [])
+
+    if not results:
+        send_message(
+            chat_id,
+            f"ما قدرت ألقى بيانات فيلم {html.escape(title)}."
+        )
+        return
+
+    # اختيار أقرب نتيجة مطابقة للاسم
+    match = next(
+        (
+            item for item in results
+            if item.get("title", "").lower() == title.lower()
+        ),
+        results[0]
+    )
+
+    show_details(chat_id, "movie", match["id"])
 
 
 def handle_message(message):
@@ -256,7 +350,7 @@ def handle_message(message):
         return
 
     if text == "🔥 أفضل 50 فيلم":
-        send_message(chat_id, "قائمة أفضل 50 فيلم قيد التجهيز.")
+        show_top50(chat_id)
         return
 
     if text == "🔥 أفضل 50 مسلسل":
@@ -286,10 +380,7 @@ def handle_message(message):
 
     except Exception as error:
         print("Search error:", error)
-        send_message(
-            chat_id,
-            "حدث خطأ أثناء البحث. حاول مرة ثانية."
-        )
+        send_message(chat_id, "حدث خطأ أثناء البحث. حاول مرة ثانية.")
 
 
 @app.route("/", methods=["GET"])
@@ -321,16 +412,17 @@ def webhook():
             })
 
             data = callback.get("data", "")
+            chat_id = callback["message"]["chat"]["id"]
 
             if data.startswith("select:"):
                 _, media_type, item_id = data.split(":")
-                chat_id = callback["message"]["chat"]["id"]
-
                 show_details(
-                    chat_id,
-                    media_type,
-                    int(item_id)
+                    chat_id, media_type, int(item_id)
                 )
+
+            elif data.startswith("top50:"):
+                index = int(data.split(":")[1])
+                show_top50_film(chat_id, index)
 
         except Exception as error:
             print("Callback error:", error)
@@ -348,6 +440,5 @@ if BOT_TOKEN and WEBHOOK_URL:
 
     try:
         telegram("setWebhook", webhook_data)
-
     except Exception as error:
         print("Webhook setup error:", error)
