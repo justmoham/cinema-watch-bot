@@ -34,6 +34,14 @@ LAST_SEARCH = {}
 PENDING_ACTION = {}
 
 # ==================================================
+# MOVIE WATCH CHANNELS
+# ==================================================
+
+MOVIE_WATCH_CHANNELS = {
+    ("The Black Hole", "2008"): "https://t.me/theblackholemovie"
+}
+
+# ==================================================
 # ARABIC TITLES
 # ==================================================
 
@@ -73,8 +81,6 @@ ARABIC_NAMES = {
     "WandaVision": "واندا فيجن",
 }
 
-# أضف تقييم Letterboxd يدويًا عند توفره.
-# المفتاح: رقم TMDB، والقيمة: التقييم من 5.
 LETTERBOXD_RATINGS = {
     # 157336: "4.3/5",
 }
@@ -125,7 +131,6 @@ def init_db():
 
 
 init_db()
-
 
 # ==================================================
 # TELEGRAM
@@ -218,7 +223,6 @@ def answer_callback(callback_id, text=None):
 
     telegram("answerCallbackQuery", data)
 
-
 # ==================================================
 # TMDB
 # ==================================================
@@ -273,10 +277,6 @@ def media_label(media_type):
 
 
 def get_poster(media_type, item_id, fallback=None):
-    """
-    يبحث عن البوستر العربي أولًا.
-    إذا لم يوجد، يستخدم الإنجليزي ثم البوستر الاحتياطي.
-    """
     endpoint = f"/{media_type}/{item_id}/images"
 
     images = tmdb(endpoint, {
@@ -285,20 +285,9 @@ def get_poster(media_type, item_id, fallback=None):
 
     posters = images.get("posters", [])
 
-    arabic = [
-        p for p in posters
-        if p.get("iso_639_1") == "ar"
-    ]
-
-    english = [
-        p for p in posters
-        if p.get("iso_639_1") == "en"
-    ]
-
-    no_language = [
-        p for p in posters
-        if p.get("iso_639_1") is None
-    ]
+    arabic = [p for p in posters if p.get("iso_639_1") == "ar"]
+    english = [p for p in posters if p.get("iso_639_1") == "en"]
+    no_language = [p for p in posters if p.get("iso_639_1") is None]
 
     for group in [arabic, english, no_language]:
         if group:
@@ -346,7 +335,6 @@ def get_imdb_rating(imdb_id):
 def get_letterboxd_rating(item_id):
     return LETTERBOXD_RATINGS.get(item_id, "غير متوفر")
 
-
 # ==================================================
 # MAIN MENU
 # ==================================================
@@ -379,7 +367,6 @@ def show_main_menu(chat_id):
         "اختر الخدمة:",
         main_keyboard()
     )
-
 
 # ==================================================
 # SEARCH
@@ -475,7 +462,6 @@ def show_search_results(chat_id, query):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # TOP 50
 # ==================================================
@@ -552,7 +538,6 @@ def show_top50(chat_id, media_type, page=1):
         f"🔥 <b>{title}</b>\nالصفحة {page} من 5\n\nاختر العمل:",
         {"inline_keyboard": buttons}
     )
-
 
 # ==================================================
 # EXCLUSIVES
@@ -704,7 +689,6 @@ def show_exclusive_list(chat_id, media_type, mode="recent"):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # WATCHLIST
 # ==================================================
@@ -772,9 +756,11 @@ def show_watchlist(chat_id, status):
         send_message(
             chat_id,
             "القائمة فاضية حاليًا.",
-            {"inline_keyboard": [[
-                {"text": "⬅️ رجوع", "callback_data": "watchmenu"}
-            ]]}
+            {
+                "inline_keyboard": [[
+                    {"text": "⬅️ رجوع", "callback_data": "watchmenu"}
+                ]]
+            }
         )
         return
 
@@ -811,7 +797,6 @@ def show_watchlist(chat_id, status):
         "📚 <b>قائمتك</b>",
         {"inline_keyboard": buttons}
     )
-
 
 # ==================================================
 # USER RATINGS AND REVIEWS
@@ -911,7 +896,6 @@ def show_my_ratings(chat_id):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # RECOMMENDATIONS
 # ==================================================
@@ -987,7 +971,6 @@ def show_recommendations(chat_id, media_type, mode):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # UPCOMING RELEASES
 # ==================================================
@@ -1059,7 +1042,6 @@ def add_reminder(user_id, media_type, item_id, release_date):
             VALUES (?, ?, ?, ?, 0)
         """, (user_id, media_type, item_id, release_date))
 
-
 # ==================================================
 # SIMILAR TITLES
 # ==================================================
@@ -1094,7 +1076,6 @@ def show_similar(chat_id, media_type, item_id):
         "🎯 <b>أعمال مشابهة</b>",
         {"inline_keyboard": buttons}
     )
-
 
 # ==================================================
 # DETAILS PAGE
@@ -1201,6 +1182,16 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         ]
     ]
 
+    # زر مشاهدة الفيلم من قناته الخاصة
+    if media_type == "movie":
+        watch_url = MOVIE_WATCH_CHANNELS.get((title, year))
+
+        if watch_url:
+            buttons.append([{
+                "text": "▶️ مشاهدة الفيلم",
+                "url": watch_url
+            }])
+
     videos = details.get("videos", {}).get("results", [])
     trailer = next(
         (
@@ -1265,7 +1256,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         send_photo(chat_id, poster, caption, keyboard)
     else:
         send_message(chat_id, caption, keyboard)
-
 
 # ==================================================
 # CALLBACK HANDLER
@@ -1456,7 +1446,6 @@ def handle_callback(callback):
             answer_callback(callback_id, "موعد الإصدار غير متوفر")
         return
 
-
 # ==================================================
 # MESSAGE HANDLER
 # ==================================================
@@ -1552,7 +1541,6 @@ def handle_message(message):
         "اختر خدمة من القائمة:",
         main_keyboard()
     )
-
 
 # ==================================================
 # WEBHOOK
