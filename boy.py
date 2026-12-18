@@ -42,6 +42,14 @@ MOVIE_WATCH_CHANNELS = {
 }
 
 # ==================================================
+# SERIES WATCH CHANNELS
+# ==================================================
+
+SERIES_WATCH_CHANNELS = {
+    "Dexter: Resurrection": "https://t.me/dexterresurrection9"
+}
+
+# ==================================================
 # ARABIC TITLES
 # ==================================================
 
@@ -1189,6 +1197,16 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         if watch_url:
             buttons.append([{
                 "text": "▶️ مشاهدة الفيلم",
+                "url": watch_url
+            }])
+
+    # زر مشاهدة المسلسل من قناته الخاصة
+    if media_type == "tv":
+        watch_url = SERIES_WATCH_CHANNELS.get(title)
+
+        if watch_url:
+            buttons.append([{
+                "text": "▶️ مشاهدة المسلسل",
                 "url": watch_url
             }])
 
