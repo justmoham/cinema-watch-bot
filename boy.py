@@ -1,3 +1,4 @@
+
 import os
 import json
 import html
@@ -24,7 +25,6 @@ OMDB_API_KEY = os.getenv("OMDB_API_KEY", "")
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p/w500"
-
 DB_PATH = os.getenv("DB_PATH", "cinema_watch.db")
 
 ACTIVE_MESSAGES = {}
@@ -72,17 +72,6 @@ SERIES_WATCH_CHANNELS = {
     "Ironheart": "https://t.me/+B0cIl5UF914yNDgy",
     "Hawkeye": "https://t.me/+Mr-CFMTskY4wY2Ji",
     "Dexter: Resurrection": "https://t.me/dexterresurrection9",
-    "Dexter": "https://t.me/wadawdwad5",
-    "The Walking Dead": "https://t.me/TheWAIking",
-    "Peaky Blinders": "https://t.me/peakibal",
-    "Game of Thrones": "https://t.me/wdadwdawds",
-    "Mr. Robot": "https://t.me/mrrobot_7",
-    "Severance": "https://t.me/Severance_e5",
-    "Fargo": "https://t.me/FARGO_SMSM",
-    "The Sopranos": "https://t.me/hh_req",
-    "The Sandman": "https://t.me/sandman_012",
-    "Lost": "https://t.me/ninwodw",
-    "Sherlock": "https://t.me/Sherlockas",
 }
 
 # ==================================================
@@ -125,9 +114,7 @@ ARABIC_NAMES = {
     "WandaVision": "واندا فيجن",
 }
 
-LETTERBOXD_RATINGS = {
-    # 157336: "4.3/5",
-}
+LETTERBOXD_RATINGS = {}
 
 # ==================================================
 # DATABASE
@@ -262,12 +249,12 @@ def send_photo(chat_id, photo, caption, reply_markup=None):
 
 def answer_callback(callback_id, text=None):
     data = {"callback_query_id": callback_id}
+
     if text:
         data["text"] = text
         data["show_alert"] = True
 
     telegram("answerCallbackQuery", data)
-
 
 # ==================================================
 # TMDB
@@ -381,7 +368,6 @@ def get_imdb_rating(imdb_id):
 def get_letterboxd_rating(item_id):
     return LETTERBOXD_RATINGS.get(item_id, "غير متوفر")
 
-
 # ==================================================
 # MAIN MENU
 # ==================================================
@@ -414,7 +400,6 @@ def show_main_menu(chat_id):
         "اختر الخدمة:",
         main_keyboard()
     )
-
 
 # ==================================================
 # SEARCH
@@ -508,7 +493,9 @@ def show_search_results(chat_id, query):
         chat_id,
         f"🔎 نتائج البحث عن: <b>{esc(query)}</b>\n\nاختر العمل:",
         {"inline_keyboard": buttons}
-    )# ==================================================
+    )
+
+# ==================================================
 # TOP 50
 # ==================================================
 
@@ -584,7 +571,6 @@ def show_top50(chat_id, media_type, page=1):
         f"🔥 <b>{title}</b>\nالصفحة {page} من 5\n\nاختر العمل:",
         {"inline_keyboard": buttons}
     )
-
 
 # ==================================================
 # EXCLUSIVES
@@ -736,7 +722,6 @@ def show_exclusive_list(chat_id, media_type, mode="recent"):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # WATCHLIST
 # ==================================================
@@ -846,7 +831,6 @@ def show_watchlist(chat_id, status):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # USER RATINGS AND REVIEWS
 # ==================================================
@@ -858,7 +842,10 @@ def save_user_rating(user_id, media_type, item_id, rating):
             VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id, media_type, item_id)
             DO UPDATE SET rating=excluded.rating
-        """, (user_id, media_type, item_id, rating))def save_user_review(user_id, media_type, item_id, review):
+        """, (user_id, media_type, item_id, rating))
+
+
+def save_user_review(user_id, media_type, item_id, review):
     with db() as con:
         con.execute("""
             INSERT INTO user_ratings(user_id, media_type, item_id, rating, review)
@@ -942,7 +929,6 @@ def show_my_ratings(chat_id):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # RECOMMENDATIONS
 # ==================================================
@@ -1018,7 +1004,6 @@ def show_recommendations(chat_id, media_type, mode):
         {"inline_keyboard": buttons}
     )
 
-
 # ==================================================
 # UPCOMING RELEASES
 # ==================================================
@@ -1090,7 +1075,6 @@ def add_reminder(user_id, media_type, item_id, release_date):
             VALUES (?, ?, ?, ?, 0)
         """, (user_id, media_type, item_id, release_date))
 
-
 # ==================================================
 # SIMILAR TITLES
 # ==================================================
@@ -1125,7 +1109,6 @@ def show_similar(chat_id, media_type, item_id):
         "🎯 <b>أعمال مشابهة</b>",
         {"inline_keyboard": buttons}
     )
-
 
 # ==================================================
 # DETAILS PAGE
@@ -1181,6 +1164,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     ) or "غير متوفر"
 
     runtime = details.get("runtime")
+
     if media_type == "movie":
         duration = f"{runtime} دقيقة" if runtime else "غير متوفر"
     else:
@@ -1195,6 +1179,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     )
 
     user_rating = get_user_rating(chat_id, media_type, item_id)
+
     user_rating_text = (
         "⭐" * user_rating["rating"]
         if user_rating and user_rating["rating"]
@@ -1232,10 +1217,12 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         ]
     ]
 
-    # Every work always gets a Watch button.
-    # If no channel URL exists, the callback displays the unavailable message.
+    # زر مشاهدة يظهر لكل عمل.
+    # إذا لم يوجد رابط، يظهر تنبيه بعد الضغط عليه.
+
     if media_type == "movie":
         watch_url = MOVIE_WATCH_CHANNELS.get((title, year))
+
         if watch_url:
             buttons.append([{
                 "text": "▶️ مشاهدة الفيلم",
@@ -1249,6 +1236,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
 
     elif media_type == "tv":
         watch_url = SERIES_WATCH_CHANNELS.get(title)
+
         if watch_url:
             buttons.append([{
                 "text": "▶️ مشاهدة المسلسل",
@@ -1261,6 +1249,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
             }])
 
     videos = details.get("videos", {}).get("results", [])
+
     trailer = next(
         (
             video for video in videos
@@ -1272,6 +1261,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
 
     if trailer:
         trailer_url = "https://www.youtube.com/watch?v=" + trailer["key"]
+
         buttons.append([{
             "text": "▶️ مشاهدة التريلر",
             "url": trailer_url
@@ -1290,7 +1280,8 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
 
     if origin == "top":
         back_data = f"top:{media_type}:{page}"
-        back_text = "⬅️ رجوع للقائمة"    elif origin == "exclusive":
+        back_text = "⬅️ رجوع للقائمة"
+    elif origin == "exclusive":
         back_data = f"exclusive:{media_type}:recent"
         back_text = "⬅️ رجوع للحصري"
     elif origin == "list":
@@ -1324,7 +1315,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     else:
         send_message(chat_id, caption, keyboard)
 
-
 # ==================================================
 # CALLBACK HANDLER
 # ==================================================
@@ -1339,7 +1329,7 @@ def handle_callback(callback):
         answer_callback(callback_id)
         return
 
-    # Unavailable watch action: show an alert without changing the page.
+    # إذا العمل ما له رابط مشاهدة، اعرض تنبيه.
     if data.startswith("watch:"):
         answer_callback(
             callback_id,
@@ -1382,6 +1372,7 @@ def handle_callback(callback):
             return
 
         buttons = search_buttons(results)
+
         buttons.append([
             {"text": "🔎 بحث جديد", "callback_data": "search_again"},
             {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
@@ -1401,14 +1392,18 @@ def handle_callback(callback):
 
     if data.startswith("exclusive:"):
         parts = data.split(":")
+
         if len(parts) == 3:
             show_exclusive_list(chat_id, parts[1], parts[2])
+
         return
 
     if data.startswith("item:"):
         parts = data.split(":")
+
         if len(parts) == 5:
             _, media_type, item_id, origin, page = parts
+
             show_details(
                 chat_id,
                 media_type,
@@ -1416,6 +1411,7 @@ def handle_callback(callback):
                 origin,
                 int(page)
             )
+
         return
 
     if data.startswith("list:"):
@@ -1454,6 +1450,7 @@ def handle_callback(callback):
         save_user_rating(chat_id, media_type, int(item_id), int(rating))
 
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             f"تم حفظ تقييمك: {'⭐' * int(rating)}",
@@ -1468,6 +1465,7 @@ def handle_callback(callback):
 
     if data.startswith("review:"):
         _, media_type, item_id = data.split(":")
+
         PENDING_ACTION[chat_id] = {
             "type": "review",
             "media_type": media_type,
@@ -1475,6 +1473,7 @@ def handle_callback(callback):
         }
 
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             "📝 اكتب مراجعتك للعمل برسالة واحدة:"
@@ -1517,11 +1516,12 @@ def handle_callback(callback):
                 int(item_id),
                 release_date
             )
+
             answer_callback(callback_id, "تم تسجيل طلب التذكير")
         else:
             answer_callback(callback_id, "موعد الإصدار غير متوفر")
-        return
 
+        return
 
 # ==================================================
 # MESSAGE HANDLER
@@ -1550,6 +1550,7 @@ def handle_message(message):
             )
 
             clear_screen(chat_id)
+
             send_message(
                 chat_id,
                 "📝 تم حفظ مراجعتك بنجاح.",
@@ -1597,6 +1598,7 @@ def handle_message(message):
 
     if text == "📩 اقتراح / مشكلة":
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             "📩 لإرسال اقتراح أو الإبلاغ عن مشكلة، تواصل مع إدارة البوت."
@@ -1606,10 +1608,12 @@ def handle_message(message):
     if SEARCH_MODE.get(chat_id):
         SEARCH_MODE[chat_id] = False
         clear_screen(chat_id)
+
         telegram("deleteMessage", {
             "chat_id": chat_id,
             "message_id": message.get("message_id")
         })
+
         show_search_results(chat_id, text)
         return
 
@@ -1618,7 +1622,6 @@ def handle_message(message):
         "اختر خدمة من القائمة:",
         main_keyboard()
     )
-
 
 # ==================================================
 # WEBHOOK
