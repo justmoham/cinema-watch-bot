@@ -1,4 +1,3 @@
-
 import os
 import json
 import html
@@ -72,7 +71,52 @@ SERIES_WATCH_CHANNELS = {
     "Ironheart": "https://t.me/+B0cIl5UF914yNDgy",
     "Hawkeye": "https://t.me/+Mr-CFMTskY4wY2Ji",
     "Dexter: Resurrection": "https://t.me/dexterresurrection9",
+    # ---- أعمال أخرى (أضيفت لاحقًا) ----
+    "Dexter": "https://t.me/wadawdwad5",
+    "The Walking Dead": "https://t.me/TheWAIking",
+    "Peaky Blinders": "https://t.me/peakibal",
+    "Game of Thrones": "https://t.me/wdadwdawds",
+    "Mr. Robot": "https://t.me/mrrobot_7",
+    "Severance": "https://t.me/Severance_e5",
+    "Fargo": "https://t.me/FARGO_SMSM",
+    "The Sopranos": "https://t.me/hh_req",
+    "The Sandman": "https://t.me/sandman_012",
+    "Lost": "https://t.me/ninwodw",
+    "Sherlock": "https://t.me/Sherlockas",
 }
+
+# ==================================================
+# ROAD TO AVENGERS: DOOMSDAY
+# ==================================================
+# القائمة لتنظيم الأعمال داخل البوت، وليست بالضرورة ترتيب مشاهدة زمنيًا.
+# search = الاسم المستخدم للبحث في TMDB، year = سنة الإصدار للتأكد من العمل الصحيح.
+
+DOOMSDAY_LIST = [
+    {"label": "X-Men", "type": "movie", "search": "X-Men", "year": "2000"},
+    {"label": "X2", "type": "movie", "search": "X2", "year": "2003"},
+    {"label": "Captain America: The First Avenger", "type": "movie",
+     "search": "Captain America: The First Avenger", "year": "2011"},
+    {"label": "The Avengers", "type": "movie", "search": "The Avengers", "year": "2012"},
+    {"label": "Avengers: Infinity War", "type": "movie",
+     "search": "Avengers: Infinity War", "year": "2018"},
+    {"label": "Avengers: Endgame", "type": "movie",
+     "search": "Avengers: Endgame", "year": "2019"},
+    {"label": "Loki", "type": "tv", "search": "Loki", "year": "2021"},
+    {"label": "Shang-Chi", "type": "movie", "search": "Shang-Chi", "year": "2021"},
+    {"label": "Spider-Man: No Way Home", "type": "movie",
+     "search": "Spider-Man: No Way Home", "year": "2021"},
+    {"label": "Doctor Strange in the Multiverse of Madness", "type": "movie",
+     "search": "Doctor Strange in the Multiverse of Madness", "year": "2022"},
+    {"label": "Black Panther: Wakanda Forever", "type": "movie",
+     "search": "Black Panther: Wakanda Forever", "year": "2022"},
+    {"label": "Deadpool & Wolverine", "type": "movie",
+     "search": "Deadpool & Wolverine", "year": "2024"},
+    {"label": "Thunderbolts*", "type": "movie", "search": "Thunderbolts", "year": "2025"},
+    {"label": "Fantastic Four: First Steps", "type": "movie",
+     "search": "The Fantastic Four: First Steps", "year": "2025"},
+]
+
+DOOMSDAY_CACHE = {}
 
 # ==================================================
 # ARABIC TITLES
@@ -379,6 +423,7 @@ def main_keyboard():
             [{"text": "🔥 أفضل 50 فيلم"},
              {"text": "🔥 أفضل 50 مسلسل"}],
             [{"text": "✨ شاهد الحصري!"}],
+            [{"text": "⚡ الطريق إلى Avengers: Doomsday"}],
             [{"text": "📚 قائمتي"},
              {"text": "🎯 ترشيحات"}],
             [{"text": "📅 الإصدارات القادمة"}],
@@ -721,6 +766,93 @@ def show_exclusive_list(chat_id, media_type, mode="recent"):
         f"✨ <b>{label}</b>\n{heading}\n\nاختر العمل:",
         {"inline_keyboard": buttons}
     )
+
+# ==================================================
+# ROAD TO AVENGERS: DOOMSDAY
+# ==================================================
+
+def show_doomsday(chat_id):
+    SEARCH_MODE[chat_id] = False
+    PENDING_ACTION.pop(chat_id, None)
+    clear_screen(chat_id)
+
+    buttons = []
+
+    for index, entry in enumerate(DOOMSDAY_LIST):
+        suffix = " 📺" if entry["type"] == "tv" else ""
+
+        buttons.append([{
+            "text": f"{index + 1}. {entry['label']}{suffix}",
+            "callback_data": f"doom:{index}"
+        }])
+
+    buttons.append([
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    send_message(
+        chat_id,
+        "⚡ <b>الطريق إلى Avengers: Doomsday</b>\n\n"
+        "أعمال تساعدك تتابع الطريق إلى Avengers: Doomsday.\n"
+        "القائمة لتنظيم الأعمال، وليست بالضرورة ترتيب مشاهدة زمنيًا.\n\n"
+        "اختر العمل:",
+        {"inline_keyboard": buttons}
+    )
+
+
+def resolve_doomsday_item(index):
+    if index in DOOMSDAY_CACHE:
+        return DOOMSDAY_CACHE[index]
+
+    if index < 0 or index >= len(DOOMSDAY_LIST):
+        return None
+
+    entry = DOOMSDAY_LIST[index]
+    media_type = entry["type"]
+
+    params = {
+        "query": entry["search"],
+        "include_adult": "false",
+        "page": 1
+    }
+
+    if entry.get("year"):
+        if media_type == "movie":
+            params["year"] = entry["year"]
+        else:
+            params["first_air_date_year"] = entry["year"]
+
+    result = tmdb(f"/search/{media_type}", params)
+    results = result.get("results", [])
+
+    if not results:
+        return None
+
+    found = (media_type, int(results[0]["id"]))
+    DOOMSDAY_CACHE[index] = found
+    return found
+
+
+def show_doomsday_item(chat_id, index):
+    found = resolve_doomsday_item(index)
+
+    if not found:
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            "تعذر تحميل هذا العمل حاليًا.",
+            {
+                "inline_keyboard": [[
+                    {"text": "⬅️ رجوع", "callback_data": "doomsday_menu"},
+                    {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+                ]]
+            }
+        )
+        return
+
+    media_type, item_id = found
+    show_details(chat_id, media_type, item_id, "doomsday", 0)
 
 # ==================================================
 # WATCHLIST
@@ -1293,6 +1425,9 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     elif origin == "upcoming":
         back_data = f"upcoming:{media_type}"
         back_text = "⬅️ رجوع للإصدارات"
+    elif origin == "doomsday":
+        back_data = "doomsday_menu"
+        back_text = "⬅️ رجوع للطريق إلى Doomsday"
     else:
         back_data = "back_search"
         back_text = "⬅️ رجوع للنتائج"
@@ -1361,6 +1496,15 @@ def handle_callback(callback):
 
     if data == "exclusive_menu":
         show_exclusive_menu(chat_id)
+        return
+
+    if data == "doomsday_menu":
+        show_doomsday(chat_id)
+        return
+
+    if data.startswith("doom:"):
+        _, index = data.split(":")
+        show_doomsday_item(chat_id, int(index))
         return
 
     if data == "back_search":
@@ -1582,6 +1726,10 @@ def handle_message(message):
 
     if text == "✨ شاهد الحصري!":
         show_exclusive_menu(chat_id)
+        return
+
+    if text == "⚡ الطريق إلى Avengers: Doomsday":
+        show_doomsday(chat_id)
         return
 
     if text == "📚 قائمتي":
