@@ -25,7 +25,6 @@ OMDB_API_KEY = os.getenv("OMDB_API_KEY", "")
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p/w500"
-
 DB_PATH = os.getenv("DB_PATH", "cinema_watch.db")
 
 ACTIVE_MESSAGES = {}
@@ -38,7 +37,7 @@ PENDING_ACTION = {}
 # ==================================================
 
 MOVIE_WATCH_CHANNELS = {
-    ("The Black Hole", "2008"): "https://t.me/theblackholemovie"
+    ("The Black Hole", "2008"): "https://t.me/theblackholemovie",
 }
 
 # ==================================================
@@ -46,7 +45,33 @@ MOVIE_WATCH_CHANNELS = {
 # ==================================================
 
 SERIES_WATCH_CHANNELS = {
-    "Dexter: Resurrection": "https://t.me/dexterresurrection9"
+    "Ms. Marvel": "https://t.me/+C2B7wx43ij1jYWZi",
+    "The Punisher": "https://t.me/+4E3e-T8e7eI3NGFi",
+    "Jessica Jones": "https://t.me/+uP_SD9A_cWxiODFi",
+    "Luke Cage": "https://t.me/+xc6Mcrt5rNU2ZWZi",
+    "Spider-Noir": "https://t.me/+_ej52Q3lS4lmOTBi",
+    "Agent Carter": "https://t.me/+lhq0dHdeYTs0YjMy",
+    "Agents of S.H.I.E.L.D.": "https://t.me/AgentsofSHIELDM",
+    "Vision Quest": "https://t.me/+TLy0tAVChBhlYzNi",
+    "What If...?": "https://t.me/+5zRJYQBpGv0yODQy",
+    "I Am Groot": "https://t.me/+DIoixvd1FuM0YjM6",
+    "Your Friendly Neighborhood Spider-Man": "https://t.me/+T06itQCWn-0wYTgy",
+    "Inhumans": "https://t.me/+wIuW8TAkLLI0ZWU6",
+    "X-Men '97": "https://t.me/+ZklKoQxGE3I5ZTQy",
+    "Eyes of Wakanda": "https://t.me/+4bi-GJlapno3YzQ6",
+    "Marvel Zombies": "https://t.me/+g9A9mKByVYMxOGFi",
+    "Wonder Man": "https://t.me/+eLdqRzH6JXU3OTVi",
+    "WandaVision": "https://t.me/+prnZnVjUozI3NDY6",
+    "The Falcon and the Winter Soldier": "https://t.me/+vCx0Ad7gALM5Mjdi",
+    "Loki": "https://t.me/+l8qRi0-RjCE5ZDJi",
+    "Moon Knight": "https://t.me/+1B9qq8S5lKZiYmY6",
+    "She-Hulk: Attorney at Law": "https://t.me/+lfwBd-LTS9w3NGMy",
+    "Secret Invasion": "https://t.me/+cHuYbi5v9yRjNzBi",
+    "Echo": "https://t.me/+iqLMgo2b3bg5MzQy",
+    "Agatha All Along": "https://t.me/+ulC19cO2RYVlMmZi",
+    "Ironheart": "https://t.me/+B0cIl5UF914yNDgy",
+    "Hawkeye": "https://t.me/+Mr-CFMTskY4wY2Ji",
+    "Dexter: Resurrection": "https://t.me/dexterresurrection9",
 }
 
 # ==================================================
@@ -89,9 +114,7 @@ ARABIC_NAMES = {
     "WandaVision": "واندا فيجن",
 }
 
-LETTERBOXD_RATINGS = {
-    # 157336: "4.3/5",
-}
+LETTERBOXD_RATINGS = {}
 
 # ==================================================
 # DATABASE
@@ -226,8 +249,10 @@ def send_photo(chat_id, photo, caption, reply_markup=None):
 
 def answer_callback(callback_id, text=None):
     data = {"callback_query_id": callback_id}
+
     if text:
         data["text"] = text
+        data["show_alert"] = True
 
     telegram("answerCallbackQuery", data)
 
@@ -1139,6 +1164,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     ) or "غير متوفر"
 
     runtime = details.get("runtime")
+
     if media_type == "movie":
         duration = f"{runtime} دقيقة" if runtime else "غير متوفر"
     else:
@@ -1153,6 +1179,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     )
 
     user_rating = get_user_rating(chat_id, media_type, item_id)
+
     user_rating_text = (
         "⭐" * user_rating["rating"]
         if user_rating and user_rating["rating"]
@@ -1190,7 +1217,9 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         ]
     ]
 
-    # زر مشاهدة الفيلم من قناته الخاصة
+    # زر مشاهدة يظهر لكل عمل.
+    # إذا لم يوجد رابط، يظهر تنبيه بعد الضغط عليه.
+
     if media_type == "movie":
         watch_url = MOVIE_WATCH_CHANNELS.get((title, year))
 
@@ -1199,9 +1228,13 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
                 "text": "▶️ مشاهدة الفيلم",
                 "url": watch_url
             }])
+        else:
+            buttons.append([{
+                "text": "▶️ مشاهدة الفيلم",
+                "callback_data": f"watch:movie:{item_id}"
+            }])
 
-    # زر مشاهدة المسلسل من قناته الخاصة
-    if media_type == "tv":
+    elif media_type == "tv":
         watch_url = SERIES_WATCH_CHANNELS.get(title)
 
         if watch_url:
@@ -1209,8 +1242,14 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
                 "text": "▶️ مشاهدة المسلسل",
                 "url": watch_url
             }])
+        else:
+            buttons.append([{
+                "text": "▶️ مشاهدة المسلسل",
+                "callback_data": f"watch:tv:{item_id}"
+            }])
 
     videos = details.get("videos", {}).get("results", [])
+
     trailer = next(
         (
             video for video in videos
@@ -1222,6 +1261,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
 
     if trailer:
         trailer_url = "https://www.youtube.com/watch?v=" + trailer["key"]
+
         buttons.append([{
             "text": "▶️ مشاهدة التريلر",
             "url": trailer_url
@@ -1289,6 +1329,14 @@ def handle_callback(callback):
         answer_callback(callback_id)
         return
 
+    # إذا العمل ما له رابط مشاهدة، اعرض تنبيه.
+    if data.startswith("watch:"):
+        answer_callback(
+            callback_id,
+            "هذا العمل لسه ما توفّر للمشاهدة."
+        )
+        return
+
     answer_callback(callback_id)
 
     if data == "main_menu":
@@ -1324,6 +1372,7 @@ def handle_callback(callback):
             return
 
         buttons = search_buttons(results)
+
         buttons.append([
             {"text": "🔎 بحث جديد", "callback_data": "search_again"},
             {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
@@ -1343,14 +1392,18 @@ def handle_callback(callback):
 
     if data.startswith("exclusive:"):
         parts = data.split(":")
+
         if len(parts) == 3:
             show_exclusive_list(chat_id, parts[1], parts[2])
+
         return
 
     if data.startswith("item:"):
         parts = data.split(":")
+
         if len(parts) == 5:
             _, media_type, item_id, origin, page = parts
+
             show_details(
                 chat_id,
                 media_type,
@@ -1358,6 +1411,7 @@ def handle_callback(callback):
                 origin,
                 int(page)
             )
+
         return
 
     if data.startswith("list:"):
@@ -1396,6 +1450,7 @@ def handle_callback(callback):
         save_user_rating(chat_id, media_type, int(item_id), int(rating))
 
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             f"تم حفظ تقييمك: {'⭐' * int(rating)}",
@@ -1410,6 +1465,7 @@ def handle_callback(callback):
 
     if data.startswith("review:"):
         _, media_type, item_id = data.split(":")
+
         PENDING_ACTION[chat_id] = {
             "type": "review",
             "media_type": media_type,
@@ -1417,6 +1473,7 @@ def handle_callback(callback):
         }
 
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             "📝 اكتب مراجعتك للعمل برسالة واحدة:"
@@ -1459,9 +1516,11 @@ def handle_callback(callback):
                 int(item_id),
                 release_date
             )
+
             answer_callback(callback_id, "تم تسجيل طلب التذكير")
         else:
             answer_callback(callback_id, "موعد الإصدار غير متوفر")
+
         return
 
 # ==================================================
@@ -1491,6 +1550,7 @@ def handle_message(message):
             )
 
             clear_screen(chat_id)
+
             send_message(
                 chat_id,
                 "📝 تم حفظ مراجعتك بنجاح.",
@@ -1538,6 +1598,7 @@ def handle_message(message):
 
     if text == "📩 اقتراح / مشكلة":
         clear_screen(chat_id)
+
         send_message(
             chat_id,
             "📩 لإرسال اقتراح أو الإبلاغ عن مشكلة، تواصل مع إدارة البوت."
@@ -1547,10 +1608,12 @@ def handle_message(message):
     if SEARCH_MODE.get(chat_id):
         SEARCH_MODE[chat_id] = False
         clear_screen(chat_id)
+
         telegram("deleteMessage", {
             "chat_id": chat_id,
             "message_id": message.get("message_id")
         })
+
         show_search_results(chat_id, text)
         return
 
