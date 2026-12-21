@@ -2,6 +2,7 @@ import os
 import json
 import html
 import math
+import random
 import calendar
 import sqlite3
 import urllib.parse
@@ -20,10 +21,12 @@ WEBHOOK_URL = os.getenv("WEBHOOK_URL", "")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "")
 OMDB_API_KEY = os.getenv("OMDB_API_KEY", "")
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p/w500"
+
 DB_PATH = os.getenv("DB_PATH", "cinema_watch.db")
 
 ACTIVE_MESSAGES = {}
@@ -33,6 +36,7 @@ PENDING_ACTION = {}
 
 # ==================================================
 # MOVIE WATCH CHANNELS
+# Add movie channels as: ("Exact TMDB title", "year"): "https://t.me/..."
 # ==================================================
 
 MOVIE_WATCH_CHANNELS = {
@@ -41,9 +45,11 @@ MOVIE_WATCH_CHANNELS = {
 
 # ==================================================
 # SERIES WATCH CHANNELS
+# Keys must match the English title returned by TMDB.
 # ==================================================
 
 SERIES_WATCH_CHANNELS = {
+    # Marvel series
     "Ms. Marvel": "https://t.me/+C2B7wx43ij1jYWZi",
     "The Punisher": "https://t.me/+4E3e-T8e7eI3NGFi",
     "Jessica Jones": "https://t.me/+uP_SD9A_cWxiODFi",
@@ -70,8 +76,9 @@ SERIES_WATCH_CHANNELS = {
     "Agatha All Along": "https://t.me/+ulC19cO2RYVlMmZi",
     "Ironheart": "https://t.me/+B0cIl5UF914yNDgy",
     "Hawkeye": "https://t.me/+Mr-CFMTskY4wY2Ji",
+
+    # Other series
     "Dexter: Resurrection": "https://t.me/dexterresurrection9",
-    # ---- أعمال أخرى (أضيفت لاحقًا) ----
     "Dexter": "https://t.me/wadawdwad5",
     "The Walking Dead": "https://t.me/TheWAIking",
     "Peaky Blinders": "https://t.me/peakibal",
@@ -84,39 +91,6 @@ SERIES_WATCH_CHANNELS = {
     "Lost": "https://t.me/ninwodw",
     "Sherlock": "https://t.me/Sherlockas",
 }
-
-# ==================================================
-# ROAD TO AVENGERS: DOOMSDAY
-# ==================================================
-# القائمة لتنظيم الأعمال داخل البوت، وليست بالضرورة ترتيب مشاهدة زمنيًا.
-# search = الاسم المستخدم للبحث في TMDB، year = سنة الإصدار للتأكد من العمل الصحيح.
-
-DOOMSDAY_LIST = [
-    {"label": "X-Men", "type": "movie", "search": "X-Men", "year": "2000"},
-    {"label": "X2", "type": "movie", "search": "X2", "year": "2003"},
-    {"label": "Captain America: The First Avenger", "type": "movie",
-     "search": "Captain America: The First Avenger", "year": "2011"},
-    {"label": "The Avengers", "type": "movie", "search": "The Avengers", "year": "2012"},
-    {"label": "Avengers: Infinity War", "type": "movie",
-     "search": "Avengers: Infinity War", "year": "2018"},
-    {"label": "Avengers: Endgame", "type": "movie",
-     "search": "Avengers: Endgame", "year": "2019"},
-    {"label": "Loki", "type": "tv", "search": "Loki", "year": "2021"},
-    {"label": "Shang-Chi", "type": "movie", "search": "Shang-Chi", "year": "2021"},
-    {"label": "Spider-Man: No Way Home", "type": "movie",
-     "search": "Spider-Man: No Way Home", "year": "2021"},
-    {"label": "Doctor Strange in the Multiverse of Madness", "type": "movie",
-     "search": "Doctor Strange in the Multiverse of Madness", "year": "2022"},
-    {"label": "Black Panther: Wakanda Forever", "type": "movie",
-     "search": "Black Panther: Wakanda Forever", "year": "2022"},
-    {"label": "Deadpool & Wolverine", "type": "movie",
-     "search": "Deadpool & Wolverine", "year": "2024"},
-    {"label": "Thunderbolts*", "type": "movie", "search": "Thunderbolts", "year": "2025"},
-    {"label": "Fantastic Four: First Steps", "type": "movie",
-     "search": "The Fantastic Four: First Steps", "year": "2025"},
-]
-
-DOOMSDAY_CACHE = {}
 
 # ==================================================
 # ARABIC TITLES
@@ -158,7 +132,9 @@ ARABIC_NAMES = {
     "WandaVision": "واندا فيجن",
 }
 
-LETTERBOXD_RATINGS = {}
+LETTERBOXD_RATINGS = {
+    # 157336: "4.3/5",
+}
 
 # ==================================================
 # DATABASE
@@ -203,6 +179,58 @@ def init_db():
                 PRIMARY KEY(user_id, media_type, item_id)
             )
         """)
+
+        con.execute("""CREATE TABLE IF NOT EXISTS bot_users (
+            user_id INTEGER PRIMARY KEY, first_seen TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS admin_watch_links (
+            media_type TEXT NOT NULL, title TEXT NOT NULL, year TEXT DEFAULT '', url TEXT NOT NULL,
+            PRIMARY KEY(media_type, title, year)
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS collections (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS collection_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, collection_id INTEGER NOT NULL,
+            media_type TEXT NOT NULL, title TEXT NOT NULL,
+            FOREIGN KEY(collection_id) REFERENCES collections(id) ON DELETE CASCADE
+        )""")
+
+        defaults = {
+            "⚡ Road to Avengers: Doomsday": [
+                ("movie", "X-Men"), ("movie", "X2"),
+                ("movie", "Captain America: The First Avenger"),
+                ("movie", "The Avengers"), ("movie", "Avengers: Infinity War"),
+                ("movie", "Avengers: Endgame"), ("tv", "Loki"),
+                ("movie", "Shang-Chi and the Legend of the Ten Rings"),
+                ("movie", "Spider-Man: No Way Home"),
+                ("movie", "Doctor Strange in the Multiverse of Madness"),
+                ("movie", "Black Panther: Wakanda Forever"),
+                ("movie", "Deadpool & Wolverine"), ("movie", "Thunderbolts*"),
+                ("movie", "The Fantastic Four: First Steps")
+            ],
+            "🏜️ Road to Dune": [("movie", "Dune"), ("movie", "Dune: Part Two")],
+            "⚡ Road to Harry Potter": [("movie", f"Harry Potter and the {x}") for x in [
+                "Philosopher's Stone", "Chamber of Secrets", "Prisoner of Azkaban",
+                "Goblet of Fire", "Order of the Phoenix", "Half-Blood Prince",
+                "Deathly Hallows – Part 1", "Deathly Hallows – Part 2"]],
+            "🌌 Road to Star Wars": [("movie", x) for x in [
+                "Star Wars: Episode I - The Phantom Menace",
+                "Star Wars: Episode II - Attack of the Clones",
+                "Star Wars: Episode III - Revenge of the Sith",
+                "Star Wars: Episode IV - A New Hope",
+                "Star Wars: Episode V - The Empire Strikes Back",
+                "Star Wars: Episode VI - Return of the Jedi"]]
+        }
+        for name, items in defaults.items():
+            cur = con.execute("INSERT OR IGNORE INTO collections(name) VALUES(?)", (name,))
+            row = con.execute("SELECT id FROM collections WHERE name=?", (name,)).fetchone()
+            if row:
+                for media_type, title in items:
+                    con.execute("""INSERT INTO collection_items(collection_id,media_type,title)
+                        SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM collection_items
+                        WHERE collection_id=? AND media_type=? AND title=?)""",
+                        (row["id"], media_type, title, row["id"], media_type, title))
 
 
 init_db()
@@ -293,7 +321,6 @@ def send_photo(chat_id, photo, caption, reply_markup=None):
 
 def answer_callback(callback_id, text=None):
     data = {"callback_query_id": callback_id}
-
     if text:
         data["text"] = text
         data["show_alert"] = True
@@ -423,9 +450,10 @@ def main_keyboard():
             [{"text": "🔥 أفضل 50 فيلم"},
              {"text": "🔥 أفضل 50 مسلسل"}],
             [{"text": "✨ شاهد الحصري!"}],
-            [{"text": "⚡ الطريق إلى Avengers: Doomsday"}],
             [{"text": "📚 قائمتي"},
              {"text": "🎯 ترشيحات"}],
+            [{"text": "🗂️ القوائم السينمائية"}],
+            [{"text": "🌙 وش تقترح لي الليلة؟"}],
             [{"text": "📅 الإصدارات القادمة"}],
             [{"text": "📩 اقتراح / مشكلة"}]
         ],
@@ -766,93 +794,6 @@ def show_exclusive_list(chat_id, media_type, mode="recent"):
         f"✨ <b>{label}</b>\n{heading}\n\nاختر العمل:",
         {"inline_keyboard": buttons}
     )
-
-# ==================================================
-# ROAD TO AVENGERS: DOOMSDAY
-# ==================================================
-
-def show_doomsday(chat_id):
-    SEARCH_MODE[chat_id] = False
-    PENDING_ACTION.pop(chat_id, None)
-    clear_screen(chat_id)
-
-    buttons = []
-
-    for index, entry in enumerate(DOOMSDAY_LIST):
-        suffix = " 📺" if entry["type"] == "tv" else ""
-
-        buttons.append([{
-            "text": f"{index + 1}. {entry['label']}{suffix}",
-            "callback_data": f"doom:{index}"
-        }])
-
-    buttons.append([
-        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
-    ])
-
-    send_message(
-        chat_id,
-        "⚡ <b>الطريق إلى Avengers: Doomsday</b>\n\n"
-        "أعمال تساعدك تتابع الطريق إلى Avengers: Doomsday.\n"
-        "القائمة لتنظيم الأعمال، وليست بالضرورة ترتيب مشاهدة زمنيًا.\n\n"
-        "اختر العمل:",
-        {"inline_keyboard": buttons}
-    )
-
-
-def resolve_doomsday_item(index):
-    if index in DOOMSDAY_CACHE:
-        return DOOMSDAY_CACHE[index]
-
-    if index < 0 or index >= len(DOOMSDAY_LIST):
-        return None
-
-    entry = DOOMSDAY_LIST[index]
-    media_type = entry["type"]
-
-    params = {
-        "query": entry["search"],
-        "include_adult": "false",
-        "page": 1
-    }
-
-    if entry.get("year"):
-        if media_type == "movie":
-            params["year"] = entry["year"]
-        else:
-            params["first_air_date_year"] = entry["year"]
-
-    result = tmdb(f"/search/{media_type}", params)
-    results = result.get("results", [])
-
-    if not results:
-        return None
-
-    found = (media_type, int(results[0]["id"]))
-    DOOMSDAY_CACHE[index] = found
-    return found
-
-
-def show_doomsday_item(chat_id, index):
-    found = resolve_doomsday_item(index)
-
-    if not found:
-        clear_screen(chat_id)
-
-        send_message(
-            chat_id,
-            "تعذر تحميل هذا العمل حاليًا.",
-            {
-                "inline_keyboard": [[
-                    {"text": "⬅️ رجوع", "callback_data": "doomsday_menu"},
-                    {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
-                ]]
-            }
-        )
-        return
-
-    media_type, item_id = found
-    show_details(chat_id, media_type, item_id, "doomsday", 0)
 
 # ==================================================
 # WATCHLIST
@@ -1296,7 +1237,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     ) or "غير متوفر"
 
     runtime = details.get("runtime")
-
     if media_type == "movie":
         duration = f"{runtime} دقيقة" if runtime else "غير متوفر"
     else:
@@ -1311,7 +1251,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     )
 
     user_rating = get_user_rating(chat_id, media_type, item_id)
-
     user_rating_text = (
         "⭐" * user_rating["rating"]
         if user_rating and user_rating["rating"]
@@ -1349,12 +1288,10 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
         ]
     ]
 
-    # زر مشاهدة يظهر لكل عمل.
-    # إذا لم يوجد رابط، يظهر تنبيه بعد الضغط عليه.
-
+    # Every work always gets a Watch button.
+    # If no channel URL exists, the callback displays the unavailable message.
     if media_type == "movie":
-        watch_url = MOVIE_WATCH_CHANNELS.get((title, year))
-
+        watch_url = get_admin_watch_link("movie", title, year) or MOVIE_WATCH_CHANNELS.get((title, year))
         if watch_url:
             buttons.append([{
                 "text": "▶️ مشاهدة الفيلم",
@@ -1367,8 +1304,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
             }])
 
     elif media_type == "tv":
-        watch_url = SERIES_WATCH_CHANNELS.get(title)
-
+        watch_url = get_admin_watch_link("tv", title, "") or SERIES_WATCH_CHANNELS.get(title)
         if watch_url:
             buttons.append([{
                 "text": "▶️ مشاهدة المسلسل",
@@ -1381,7 +1317,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
             }])
 
     videos = details.get("videos", {}).get("results", [])
-
     trailer = next(
         (
             video for video in videos
@@ -1393,7 +1328,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
 
     if trailer:
         trailer_url = "https://www.youtube.com/watch?v=" + trailer["key"]
-
         buttons.append([{
             "text": "▶️ مشاهدة التريلر",
             "url": trailer_url
@@ -1425,9 +1359,6 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     elif origin == "upcoming":
         back_data = f"upcoming:{media_type}"
         back_text = "⬅️ رجوع للإصدارات"
-    elif origin == "doomsday":
-        back_data = "doomsday_menu"
-        back_text = "⬅️ رجوع للطريق إلى Doomsday"
     else:
         back_data = "back_search"
         back_text = "⬅️ رجوع للنتائج"
@@ -1464,7 +1395,7 @@ def handle_callback(callback):
         answer_callback(callback_id)
         return
 
-    # إذا العمل ما له رابط مشاهدة، اعرض تنبيه.
+    # Unavailable watch action: show an alert without changing the page.
     if data.startswith("watch:"):
         answer_callback(
             callback_id,
@@ -1498,15 +1429,6 @@ def handle_callback(callback):
         show_exclusive_menu(chat_id)
         return
 
-    if data == "doomsday_menu":
-        show_doomsday(chat_id)
-        return
-
-    if data.startswith("doom:"):
-        _, index = data.split(":")
-        show_doomsday_item(chat_id, int(index))
-        return
-
     if data == "back_search":
         clear_screen(chat_id)
         results = LAST_SEARCH.get(chat_id, [])
@@ -1516,7 +1438,6 @@ def handle_callback(callback):
             return
 
         buttons = search_buttons(results)
-
         buttons.append([
             {"text": "🔎 بحث جديد", "callback_data": "search_again"},
             {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
@@ -1536,18 +1457,14 @@ def handle_callback(callback):
 
     if data.startswith("exclusive:"):
         parts = data.split(":")
-
         if len(parts) == 3:
             show_exclusive_list(chat_id, parts[1], parts[2])
-
         return
 
     if data.startswith("item:"):
         parts = data.split(":")
-
         if len(parts) == 5:
             _, media_type, item_id, origin, page = parts
-
             show_details(
                 chat_id,
                 media_type,
@@ -1555,7 +1472,6 @@ def handle_callback(callback):
                 origin,
                 int(page)
             )
-
         return
 
     if data.startswith("list:"):
@@ -1594,7 +1510,6 @@ def handle_callback(callback):
         save_user_rating(chat_id, media_type, int(item_id), int(rating))
 
         clear_screen(chat_id)
-
         send_message(
             chat_id,
             f"تم حفظ تقييمك: {'⭐' * int(rating)}",
@@ -1609,7 +1524,6 @@ def handle_callback(callback):
 
     if data.startswith("review:"):
         _, media_type, item_id = data.split(":")
-
         PENDING_ACTION[chat_id] = {
             "type": "review",
             "media_type": media_type,
@@ -1617,7 +1531,6 @@ def handle_callback(callback):
         }
 
         clear_screen(chat_id)
-
         send_message(
             chat_id,
             "📝 اكتب مراجعتك للعمل برسالة واحدة:"
@@ -1660,11 +1573,9 @@ def handle_callback(callback):
                 int(item_id),
                 release_date
             )
-
             answer_callback(callback_id, "تم تسجيل طلب التذكير")
         else:
             answer_callback(callback_id, "موعد الإصدار غير متوفر")
-
         return
 
 # ==================================================
@@ -1694,7 +1605,6 @@ def handle_message(message):
             )
 
             clear_screen(chat_id)
-
             send_message(
                 chat_id,
                 "📝 تم حفظ مراجعتك بنجاح.",
@@ -1728,10 +1638,6 @@ def handle_message(message):
         show_exclusive_menu(chat_id)
         return
 
-    if text == "⚡ الطريق إلى Avengers: Doomsday":
-        show_doomsday(chat_id)
-        return
-
     if text == "📚 قائمتي":
         show_watchlist_menu(chat_id)
         return
@@ -1746,7 +1652,6 @@ def handle_message(message):
 
     if text == "📩 اقتراح / مشكلة":
         clear_screen(chat_id)
-
         send_message(
             chat_id,
             "📩 لإرسال اقتراح أو الإبلاغ عن مشكلة، تواصل مع إدارة البوت."
@@ -1756,12 +1661,10 @@ def handle_message(message):
     if SEARCH_MODE.get(chat_id):
         SEARCH_MODE[chat_id] = False
         clear_screen(chat_id)
-
         telegram("deleteMessage", {
             "chat_id": chat_id,
             "message_id": message.get("message_id")
         })
-
         show_search_results(chat_id, text)
         return
 
@@ -1824,5 +1727,248 @@ def setup_webhook():
 
     print("Webhook setup:", result)
 
+
+
+# ==================================================
+# COLLECTIONS, TONIGHT PICK & ADMIN PANEL (EXTENSION)
+# ==================================================
+
+ADMIN_PENDING = {}
+
+
+def is_admin(user_id):
+    return bool(ADMIN_ID) and str(user_id) == ADMIN_ID
+
+
+def register_user(user_id):
+    try:
+        with db() as con:
+            con.execute("INSERT OR IGNORE INTO bot_users(user_id) VALUES(?)", (int(user_id),))
+    except Exception as e:
+        print("User registration error:", e)
+
+
+def get_admin_watch_link(media_type, title, year=""):
+    try:
+        with db() as con:
+            row = con.execute("SELECT url FROM admin_watch_links WHERE media_type=? AND title=? AND year=?",
+                              (media_type, title, year or "")).fetchone()
+            return row["url"] if row else None
+    except Exception:
+        return None
+
+
+def show_collections(chat_id):
+    with db() as con:
+        rows = con.execute("SELECT id,name FROM collections ORDER BY id").fetchall()
+    buttons = [[{"text": row["name"], "callback_data": f"collection:{row['id']}"}] for row in rows]
+    buttons.append([{"text": "🏠 الرئيسية", "callback_data": "main_menu"}])
+    send_message(chat_id, "🗂️ <b>القوائم السينمائية</b>\n\nاختر السلسلة اللي تبغى تستعرض أعمالها:",
+                 {"inline_keyboard": buttons})
+
+
+def show_collection(chat_id, collection_id):
+    with db() as con:
+        col = con.execute("SELECT name FROM collections WHERE id=?", (collection_id,)).fetchone()
+        items = con.execute("SELECT id,media_type,title FROM collection_items WHERE collection_id=? ORDER BY id",
+                            (collection_id,)).fetchall()
+    if not col:
+        send_message(chat_id, "القائمة غير موجودة.")
+        return
+    buttons = []
+    for item in items:
+        label = "🎬" if item["media_type"] == "movie" else "📺"
+        buttons.append([{"text": f"{label} {item['title']}",
+                          "callback_data": f"collection_item:{item['media_type']}:{item['id']}"}])
+    buttons.extend([[{"text": "⬅️ القوائم", "callback_data": "collections"}],
+                    [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]])
+    send_message(chat_id, f"🗂️ <b>{esc(col['name'])}</b>\n\nعدد الأعمال: {len(items)}",
+                 {"inline_keyboard": buttons})
+
+
+def show_collection_item(chat_id, media_type, item_row_id):
+    with db() as con:
+        row = con.execute("SELECT title FROM collection_items WHERE id=?", (item_row_id,)).fetchone()
+    if not row:
+        send_message(chat_id, "العمل غير موجود في القائمة.")
+        return
+    result = tmdb(f"/search/{media_type}", {"query": row["title"], "include_adult": "false"})
+    found = result.get("results", [])
+    if not found:
+        send_message(chat_id, f"ما لقيت <b>{esc(row['title'])}</b> في TMDB حالياً.")
+        return
+    show_details(chat_id, media_type, int(found[0]["id"]), "collection", 0)
+
+
+def tonight_pick(chat_id):
+    # One recommendation only: a feature film (<=120 min) or a short TV series.
+    choices = []
+    movies = tmdb("/discover/movie", {"sort_by": "vote_average.desc", "vote_count.gte": 500,
+                                      "with_runtime.lte": 120, "page": random.randint(1, 5)})
+    tv = tmdb("/discover/tv", {"sort_by": "vote_average.desc", "vote_count.gte": 100,
+                               "with_number_of_episodes.lte": 20, "page": random.randint(1, 5)})
+    for item in movies.get("results", []):
+        if item.get("poster_path"):
+            choices.append(("movie", item))
+    for item in tv.get("results", []):
+        if item.get("poster_path"):
+            choices.append(("tv", item))
+    if not choices:
+        send_message(chat_id, "ما قدرت أجيب ترشيح الليلة حالياً. جرّب بعد شوي.")
+        return
+    media_type, item = random.choice(choices)
+    show_details(chat_id, media_type, int(item["id"]), "tonight", 0)
+
+
+def admin_panel(chat_id):
+    if not is_admin(chat_id):
+        send_message(chat_id, "هذه اللوحة مخصصة للأدمن فقط.")
+        return
+    buttons = [
+        [{"text": "➕ إضافة رابط مشاهدة", "callback_data": "adm:addlink"},
+         {"text": "🗑 حذف رابط", "callback_data": "adm:dellink"}],
+        [{"text": "➕ إنشاء قائمة", "callback_data": "adm:addcollection"},
+         {"text": "🗑 حذف قائمة", "callback_data": "adm:delcollection"}],
+        [{"text": "➕ إضافة عمل لقائمة", "callback_data": "adm:additem"},
+         {"text": "🗑 حذف عمل من قائمة", "callback_data": "adm:delitem"}],
+        [{"text": "📢 إرسال إعلان", "callback_data": "adm:broadcast"}],
+        [{"text": "📊 الإحصائيات", "callback_data": "adm:stats"}],
+        [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
+    ]
+    send_message(chat_id, "🛠️ <b>لوحة تحكم CINEMA WATCH</b>\nاختر العملية:", {"inline_keyboard": buttons})
+
+
+def admin_prompt(chat_id, action, prompt):
+    ADMIN_PENDING[chat_id] = action
+    send_message(chat_id, prompt)
+
+
+def handle_admin_callback(callback, chat_id, data):
+    if not is_admin(chat_id):
+        answer_callback(callback.get("id"), "غير مصرح لك باستخدام لوحة الأدمن")
+        return True
+    answer_callback(callback.get("id"))
+    if data == "adm:stats":
+        with db() as con:
+            users = con.execute("SELECT COUNT(*) n FROM bot_users").fetchone()["n"]
+            wants = con.execute("SELECT COUNT(*) n FROM watchlist WHERE status='want'").fetchone()["n"]
+            watched = con.execute("SELECT COUNT(*) n FROM watchlist WHERE status='watched'").fetchone()["n"]
+            links = con.execute("SELECT COUNT(*) n FROM admin_watch_links").fetchone()["n"]
+            collections = con.execute("SELECT COUNT(*) n FROM collections").fetchone()["n"]
+        send_message(chat_id, f"📊 <b>إحصائيات البوت</b>\nالمستخدمون: {users}\nقائمة المشاهدة: {wants}\nشاهدته: {watched}\nروابط الإدارة: {links}\nالقوائم: {collections}")
+    elif data == "adm:addlink":
+        admin_prompt(chat_id, "addlink", "أرسل البيانات بهذا التنسيق:\n<code>movie|اسم الفيلم|السنة|الرابط</code>\nأو للمسلسل:\n<code>tv|اسم المسلسل||الرابط</code>")
+    elif data == "adm:dellink":
+        admin_prompt(chat_id, "dellink", "أرسل نوع العمل ثم اسمه بهذا التنسيق:\n<code>movie|اسم الفيلم|السنة</code>\nأو\n<code>tv|اسم المسلسل|</code>")
+    elif data == "adm:addcollection":
+        admin_prompt(chat_id, "addcollection", "أرسل اسم القائمة الجديدة.")
+    elif data == "adm:delcollection":
+        admin_prompt(chat_id, "delcollection", "أرسل اسم القائمة المراد حذفها.")
+    elif data == "adm:additem":
+        admin_prompt(chat_id, "additem", "أرسل البيانات بهذا التنسيق:\n<code>اسم القائمة|movie أو tv|اسم العمل</code>")
+    elif data == "adm:delitem":
+        admin_prompt(chat_id, "delitem", "أرسل البيانات بهذا التنسيق:\n<code>اسم القائمة|اسم العمل</code>")
+    elif data == "adm:broadcast":
+        admin_prompt(chat_id, "broadcast", "أرسل نص الإعلان. سيتم إرساله لمستخدمي البوت المسجلين.")
+    return True
+
+
+def process_admin_message(chat_id, text):
+    action = ADMIN_PENDING.pop(chat_id, None)
+    if not action:
+        return False
+    try:
+        with db() as con:
+            if action == "addlink":
+                parts = text.split("|", 3)
+                if len(parts) != 4 or parts[0].strip() not in ("movie", "tv") or not parts[1].strip() or not parts[3].strip().startswith("https://t.me/"):
+                    raise ValueError("التنسيق غير صحيح أو الرابط ليس رابط تيليجرام.")
+                media, title, year, url = [x.strip() for x in parts]
+                con.execute("INSERT OR REPLACE INTO admin_watch_links(media_type,title,year,url) VALUES(?,?,?,?)",
+                            (media, title, year if media == "movie" else "", url))
+                send_message(chat_id, "تم حفظ رابط المشاهدة.")
+            elif action == "dellink":
+                parts = text.split("|", 2)
+                if len(parts) != 3:
+                    raise ValueError("التنسيق غير صحيح.")
+                con.execute("DELETE FROM admin_watch_links WHERE media_type=? AND title=? AND year=?",
+                            (parts[0].strip(), parts[1].strip(), parts[2].strip()))
+                send_message(chat_id, "تم حذف الرابط إذا كان موجوداً.")
+            elif action == "addcollection":
+                con.execute("INSERT INTO collections(name) VALUES(?)", (text.strip(),))
+                send_message(chat_id, "تم إنشاء القائمة.")
+            elif action == "delcollection":
+                row = con.execute("SELECT id FROM collections WHERE name=?", (text.strip(),)).fetchone()
+                if row:
+                    con.execute("DELETE FROM collection_items WHERE collection_id=?", (row["id"],))
+                    con.execute("DELETE FROM collections WHERE id=?", (row["id"],))
+                send_message(chat_id, "تم حذف القائمة إذا كانت موجودة.")
+            elif action == "additem":
+                parts = text.split("|", 2)
+                if len(parts) != 3 or parts[1].strip() not in ("movie", "tv"):
+                    raise ValueError("التنسيق غير صحيح.")
+                col = con.execute("SELECT id FROM collections WHERE name=?", (parts[0].strip(),)).fetchone()
+                if not col:
+                    raise ValueError("ما لقيت القائمة بهذا الاسم.")
+                con.execute("INSERT INTO collection_items(collection_id,media_type,title) VALUES(?,?,?)",
+                            (col["id"], parts[1].strip(), parts[2].strip()))
+                send_message(chat_id, "تمت إضافة العمل للقائمة.")
+            elif action == "delitem":
+                parts = text.split("|", 1)
+                if len(parts) != 2:
+                    raise ValueError("التنسيق غير صحيح.")
+                col = con.execute("SELECT id FROM collections WHERE name=?", (parts[0].strip(),)).fetchone()
+                if col:
+                    con.execute("DELETE FROM collection_items WHERE collection_id=? AND title=?",
+                                (col["id"], parts[1].strip()))
+                send_message(chat_id, "تم حذف العمل إذا كان موجوداً.")
+            elif action == "broadcast":
+                ids = [r["user_id"] for r in con.execute("SELECT user_id FROM bot_users").fetchall()]
+                sent = 0
+                for uid in ids:
+                    result = telegram("sendMessage", {"chat_id": uid, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True})
+                    if result.get("ok"):
+                        sent += 1
+                send_message(chat_id, f"انتهى الإرسال. وصل الإعلان إلى {sent} من أصل {len(ids)} مستخدم.")
+    except Exception as e:
+        send_message(chat_id, f"تعذر تنفيذ العملية: {esc(e)}")
+    return True
+
+
+# Extend the existing handlers without removing their original features.
+_base_handle_callback = handle_callback
+
+def handle_callback(callback):
+    data = callback.get("data", "")
+    chat_id = callback.get("message", {}).get("chat", {}).get("id")
+    if data.startswith("adm:") and chat_id is not None:
+        handle_admin_callback(callback, chat_id, data)
+        return
+    if data == "collections" and chat_id is not None:
+        answer_callback(callback.get("id")); show_collections(chat_id); return
+    if data.startswith("collection:") and chat_id is not None:
+        answer_callback(callback.get("id")); show_collection(chat_id, int(data.split(":", 1)[1])); return
+    if data.startswith("collection_item:") and chat_id is not None:
+        _, media_type, row_id = data.split(":", 2)
+        answer_callback(callback.get("id")); show_collection_item(chat_id, media_type, int(row_id)); return
+    return _base_handle_callback(callback)
+
+
+_base_handle_message = handle_message
+
+def handle_message(message):
+    chat_id = message.get("chat", {}).get("id")
+    text_value = message.get("text", "")
+    if chat_id and text_value:
+        register_user(chat_id)
+        if text_value == "/admin":
+            admin_panel(chat_id); return
+        if chat_id in ADMIN_PENDING and is_admin(chat_id):
+            process_admin_message(chat_id, text_value); return
+        if text_value == "🗂️ القوائم السينمائية":
+            show_collections(chat_id); return
+        if text_value == "🌙 وش تقترح لي الليلة؟":
+            tonight_pick(chat_id); return
+    return _base_handle_message(message)
 
 setup_webhook()
