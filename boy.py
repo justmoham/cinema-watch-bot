@@ -1704,6 +1704,7 @@ def show_admin_menu(chat_id):
         {"inline_keyboard": [
             [{"text": "📊 إحصائيات البوت", "callback_data": "admin:stats"}],
             [{"text": "📢 إرسال إعلان", "callback_data": "admin:bc"}],
+            [{"text": "💾 نسخة احتياطية الآن", "callback_data": "admin:backup"}],
             [{"text": "➕ إضافة روابط مشاهدة", "callback_data": "admin:add"}],
             [{"text": "📋 الروابط المضافة", "callback_data": "admin:list"}],
             [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
@@ -1833,6 +1834,8 @@ def process_admin_links(chat_id, text):
     for error in errors[:10]:
         lines.append(f"❌ {esc(error)}")
 
+    schedule_backup(20)
+
     clear_screen(chat_id)
 
     send_message(
@@ -1919,6 +1922,7 @@ def handle_admin_callback(chat_id, parts):
                 (int(parts[2]),)
             )
 
+        schedule_backup(20)
         show_admin_links(chat_id)
         return
 
@@ -3449,6 +3453,7 @@ def track_user(update):
                 DO UPDATE SET last_seen=excluded.last_seen, blocked=0
             """, (user_id, now, now))
 
+        schedule_backup(300)
         return user_id
     except Exception as e:
         print("track_user error:", e)
@@ -3673,6 +3678,9 @@ def run_broadcast(admin_id, text):
 
 
 def handle_admin_more(chat_id, action, parts):
+    if handle_backup_actions(chat_id, action):
+        return True
+
     if action == "stats":
         show_admin_stats(chat_id)
         return True
@@ -4616,6 +4624,351 @@ def handle_more_message(chat_id, text):
 
 
 # ==================================================
+# AUTOMATIC BACKUP + RESTORE (v5)
+# ==================================================
+# الفكرة: Render يمسح ملف القاعدة مع كل تحديث، فالبوت يرسل نسخة من القاعدة
+# لمحادثة الأدمن ويثبتها، وعند التشغيل إذا كانت القاعدة فاضية يسترجعها تلقائيًا.
+
+import shutil
+
+BACKUP_FILENAME = "cinema_watch_backup.db"
+BACKUP_LOCK = threading.Lock()
+BACKUP_STATE = {"scheduled": False, "last_message_id": None}
+PENDING_RESTORE = {}
+
+
+def backup_chat_id():
+    return min(ADMIN_IDS) if ADMIN_IDS else None
+
+
+def database_is_empty():
+    tables = [
+        "custom_links", "bot_users", "watchlist",
+        "user_ratings", "series_progress", "reminders"
+    ]
+
+    try:
+        with db() as con:
+            for table in tables:
+                row = con.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+
+                if row["n"] > 0:
+                    return False
+    except Exception as e:
+        print("database_is_empty error:", e)
+        return False
+
+    return True
+
+
+def valid_backup_file(path):
+    try:
+        con = sqlite3.connect(path)
+
+        try:
+            integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+            names = {
+                row[0] for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        finally:
+            con.close()
+
+        return integrity == "ok" and {"watchlist", "user_ratings"} <= names
+    except Exception:
+        return False
+
+
+def send_document_multipart(chat_id, path, filename, caption):
+    """يرفع ملف لتيليجرام ويرجع بيانات الرسالة (أو None)."""
+    if not BOT_TOKEN:
+        return None
+
+    boundary = "----CinemaWatch" + os.urandom(8).hex()
+    chunks = []
+
+    def add_field(name, value):
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+
+    add_field("chat_id", chat_id)
+    add_field("caption", caption)
+    add_field("disable_notification", "true")
+
+    with open(path, "rb") as file:
+        content = file.read()
+
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(content)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+    request_obj = urllib.request.Request(
+        f"{TELEGRAM_API}/sendDocument",
+        data=b"".join(chunks),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    )
+
+    try:
+        with urllib.request.urlopen(request_obj, timeout=60) as response:
+            body = json.loads(response.read().decode("utf-8"))
+
+        if body.get("ok"):
+            return body.get("result")
+    except Exception as e:
+        print("sendDocument error:", e)
+
+    return None
+
+
+def backup_database(reason="auto"):
+    """يرسل نسخة من القاعدة لمحادثة الأدمن ويثبتها. يرجع True عند النجاح."""
+    target = backup_chat_id()
+
+    if not BOT_TOKEN or not target:
+        return False
+
+    if database_is_empty():
+        return False
+
+    with BACKUP_LOCK:
+        temp_path = f"{DB_PATH}.backup.tmp"
+
+        try:
+            source = sqlite3.connect(DB_PATH, timeout=20)
+            destination = sqlite3.connect(temp_path)
+
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+                source.close()
+
+            caption = (
+                "💾 نسخة احتياطية من بيانات CINEMA WATCH\n"
+                f"{datetime.now().isoformat(timespec='seconds')} · {reason}\n\n"
+                "لا تحذفها: البوت يسترجع منها تلقائيًا بعد أي تحديث."
+            )
+
+            message = send_document_multipart(
+                target, temp_path, BACKUP_FILENAME, caption
+            )
+
+            if not message or not message.get("message_id"):
+                return False
+
+            message_id = message["message_id"]
+
+            telegram_raw("pinChatMessage", {
+                "chat_id": target,
+                "message_id": message_id,
+                "disable_notification": True
+            })
+
+            old_id = BACKUP_STATE["last_message_id"]
+
+            if old_id and old_id != message_id:
+                telegram_raw("deleteMessage", {
+                    "chat_id": target,
+                    "message_id": old_id
+                })
+
+            BACKUP_STATE["last_message_id"] = message_id
+            return True
+        except Exception as e:
+            print("backup error:", e)
+            return False
+        finally:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except Exception:
+                pass
+
+
+def schedule_backup(delay=300):
+    """يجدول نسخة احتياطية بعد مهلة (دمج الطلبات المتقاربة في نسخة وحدة)."""
+    if not BOT_TOKEN or not ADMIN_IDS:
+        return
+
+    if BACKUP_STATE["scheduled"]:
+        return
+
+    BACKUP_STATE["scheduled"] = True
+
+    def run():
+        BACKUP_STATE["scheduled"] = False
+
+        try:
+            backup_database("auto")
+        except Exception as e:
+            print("scheduled backup error:", e)
+
+    timer = threading.Timer(delay, run)
+    timer.daemon = True
+    timer.start()
+
+
+def download_telegram_file(file_id, destination):
+    """ينزّل ملف من تيليجرام إلى destination. يرجع True عند النجاح."""
+    info = telegram("getFile", {"file_id": file_id})
+    file_path = (info.get("result") or {}).get("file_path")
+
+    if not file_path:
+        return False
+
+    url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
+
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+
+        if len(data) > 50 * 1024 * 1024:
+            return False
+
+        with open(destination, "wb") as file:
+            file.write(data)
+
+        return True
+    except Exception as e:
+        print("download error:", e)
+        return False
+
+
+def restore_from_file_id(file_id):
+    """يستبدل القاعدة الحالية بنسخة من تيليجرام بعد التحقق منها."""
+    temp_path = f"{DB_PATH}.restore.tmp"
+
+    try:
+        if not download_telegram_file(file_id, temp_path):
+            return False
+
+        if not valid_backup_file(temp_path):
+            print("restore: invalid backup file")
+            return False
+
+        os.replace(temp_path, DB_PATH)
+
+        init_db()
+        init_extra_db()
+        init_more_db()
+        return True
+    except Exception as e:
+        print("restore error:", e)
+        return False
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
+
+
+def restore_from_pinned_backup():
+    """عند التشغيل: إذا القاعدة فاضية، يسترجع آخر نسخة مثبتة عند الأدمن."""
+    try:
+        target = backup_chat_id()
+
+        if not BOT_TOKEN or not target:
+            return False
+
+        if not database_is_empty():
+            return False
+
+        chat = telegram("getChat", {"chat_id": target})
+        pinned = (chat.get("result") or {}).get("pinned_message") or {}
+        document = pinned.get("document") or {}
+
+        if not str(document.get("file_name", "")).startswith("cinema_watch_backup"):
+            print("restore: no pinned backup found")
+            return False
+
+        if restore_from_file_id(document.get("file_id")):
+            BACKUP_STATE["last_message_id"] = pinned.get("message_id")
+            print("restore: database restored from pinned backup")
+            return True
+    except Exception as e:
+        print("restore_from_pinned_backup error:", e)
+
+    return False
+
+# ==================================================
+# MANUAL RESTORE (ADMIN SENDS THE BACKUP FILE)
+# ==================================================
+
+def handle_document(message):
+    chat_id = message.get("chat", {}).get("id")
+    document = message.get("document") or {}
+    file_name = str(document.get("file_name", ""))
+
+    if not chat_id or not is_admin(chat_id):
+        return
+
+    if not file_name.endswith(".db"):
+        send_message(chat_id, "أرسل ملف النسخة الاحتياطية (امتداده .db) لو تبغى تسترجعه.")
+        return
+
+    PENDING_RESTORE[chat_id] = document.get("file_id")
+
+    send_message(
+        chat_id,
+        "⚠️ <b>استرجاع نسخة احتياطية</b>\n\n"
+        "هذا يستبدل كل بيانات البوت الحالية (الروابط، القوائم، التقييمات) "
+        "بمحتوى الملف.\n\nتأكيد؟",
+        {"inline_keyboard": [
+            [{"text": "✅ نعم، استرجع", "callback_data": "admin:restore"}],
+            [{"text": "❌ إلغاء", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+
+def handle_backup_actions(chat_id, action):
+    if action == "backup":
+        if database_is_empty():
+            send_message(chat_id, "ما فيه بيانات تستاهل النسخ حاليًا (القاعدة فاضية).")
+        elif backup_database("يدوية"):
+            send_message(
+                chat_id,
+                "✅ أرسلت لك النسخة الاحتياطية وثبّتها في هذي المحادثة."
+            )
+        else:
+            send_message(chat_id, "❌ ما قدرت أرسل النسخة الاحتياطية، جرّب مرة ثانية.")
+
+        return True
+
+    if action == "restore":
+        file_id = PENDING_RESTORE.pop(chat_id, None)
+
+        if not file_id:
+            send_message(chat_id, "ما فيه ملف جاهز للاسترجاع. أرسل ملف النسخة أول.")
+        elif restore_from_file_id(file_id):
+            send_message(
+                chat_id,
+                "✅ تم استرجاع النسخة الاحتياطية.",
+                {"inline_keyboard": [[
+                    {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+                ]]}
+            )
+        else:
+            send_message(chat_id, "❌ الملف غير صالح أو فشل الاسترجاع. البيانات الحالية ما تغيّرت.")
+
+        return True
+
+    return False
+
+
+# ==================================================
 # CALLBACK HANDLER
 # ==================================================
 
@@ -4977,7 +5330,10 @@ def webhook():
             handle_callback(update["callback_query"])
 
         elif "message" in update:
-            handle_message(update["message"])
+            if update["message"].get("document"):
+                handle_document(update["message"])
+            else:
+                handle_message(update["message"])
 
     except Exception as e:
         print("Update error:", e)
@@ -5006,4 +5362,5 @@ def setup_webhook():
     print("Webhook setup:", result)
 
 
+restore_from_pinned_backup()
 setup_webhook()
