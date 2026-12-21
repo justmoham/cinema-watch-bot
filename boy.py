@@ -326,6 +326,7 @@ def tmdb(endpoint, params=None, language="en-US"):
 
     except Exception as e:
         print("TMDB error:", e)
+        report_error("TMDB", e)
         return {}
 
 
@@ -457,7 +458,7 @@ def start_search(chat_id):
     PENDING_ACTION.pop(chat_id, None)
     clear_screen(chat_id)
 
-    send_message(chat_id, "🔎 اكتب اسم الفيلم أو المسلسل بالإنجليزي:")
+    send_message(chat_id, "🔎 اكتب اسم الفيلم أو المسلسل أو الممثل (بالإنجليزي أو العربي):")
 
 
 def search_tmdb(query):
@@ -466,6 +467,13 @@ def search_tmdb(query):
         "include_adult": "false",
         "page": 1
     })
+
+    if not result.get("results") and has_arabic(query):
+        result = tmdb("/search/multi", {
+            "query": query,
+            "include_adult": "false",
+            "page": 1
+        }, language="ar")
 
     items = []
 
@@ -515,6 +523,7 @@ def show_search_results(chat_id, query):
 
     results = search_tmdb(query)
     LAST_SEARCH[chat_id] = results
+    log_search(chat_id, query, len(results))
 
     if not results:
         send_message(
@@ -530,6 +539,7 @@ def show_search_results(chat_id, query):
         return
 
     buttons = search_buttons(results)
+    buttons.extend(search_people_buttons(query))
 
     buttons.append([
         {"text": "🔎 بحث جديد", "callback_data": "search_again"},
@@ -907,6 +917,7 @@ def show_watchlist_menu(chat_id):
         [{"text": "📍 مسلسلاتي (المتابعة)", "callback_data": "mytrack"}],
         [{"text": "📊 إحصائياتي", "callback_data": "stats"},
          {"text": "📝 مراجعاتي", "callback_data": "myreviews"}],
+        [{"text": "📤 قائمتي كنص", "callback_data": "exportlist"}],
         [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
     ]
 
@@ -1079,6 +1090,11 @@ def show_recommendation_menu(chat_id):
         [{"text": "🔥 أفلام رائجة", "callback_data": "recommend:movie:trend"}],
         [{"text": "🔥 مسلسلات رائجة", "callback_data": "recommend:tv:trend"}],
         [{"text": "🎲 عمل عشوائي", "callback_data": "recommend:movie:random"}],
+        [{"text": "🎁 عمل اليوم", "callback_data": "daily"}],
+        [{"text": "✨ مخصصة لي", "callback_data": "recfor"}],
+        [{"text": "🎭 تصفح حسب النوع", "callback_data": "gb:start"},
+         {"text": "🕰 حسب العقد", "callback_data": "dc:menu"}],
+        [{"text": "🎮 تحدي المعلومات", "callback_data": "quiz:start"}],
         [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
     ]
 
@@ -1266,6 +1282,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     title = get_title(details, media_type)
     arabic = arabic_title(title)
     year = get_year(details, media_type)
+    log_item_view(media_type, item_id, title, year)
 
     rating = float(details.get("vote_average", 0))
     votes = int(details.get("vote_count", 0))
@@ -1433,6 +1450,11 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
             "callback_data": f"track:{item_id}"
         }])
 
+    share = share_button(media_type, item_id, title)
+
+    if share:
+        buttons.append([share])
+
     if user_rating and (
         user_rating["rating"]
         or (user_rating["review"] or "").strip()
@@ -1466,6 +1488,15 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     elif origin == "night":
         back_data = "night:start"
         back_text = "⬅️ اقتراح جديد"
+    elif origin.startswith("gb") and origin[2:].isdigit():
+        back_data = f"gb:l:{media_type}:{origin[2:]}:{page}"
+        back_text = "⬅️ رجوع للقائمة"
+    elif origin.startswith("dc") and origin[2:].isdigit():
+        back_data = f"dc:l:{origin[2:]}:{page}"
+        back_text = "⬅️ رجوع للقائمة"
+    elif origin in ("daily", "recfor"):
+        back_data = "recommendmenu"
+        back_text = "⬅️ رجوع"
     elif origin == "person":
         back_data = f"person:{page}:n:0"
         back_text = "⬅️ رجوع للشخص"
@@ -1671,6 +1702,8 @@ def show_admin_menu(chat_id):
         "🛠 <b>لوحة الأدمن</b>\n\n"
         f"الروابط المضافة من هنا: {count}",
         {"inline_keyboard": [
+            [{"text": "📊 إحصائيات البوت", "callback_data": "admin:stats"}],
+            [{"text": "📢 إرسال إعلان", "callback_data": "admin:bc"}],
             [{"text": "➕ إضافة روابط مشاهدة", "callback_data": "admin:add"}],
             [{"text": "📋 الروابط المضافة", "callback_data": "admin:list"}],
             [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
@@ -1853,6 +1886,9 @@ def handle_admin_callback(chat_id, parts):
         return
 
     action = parts[1] if len(parts) > 1 else "menu"
+
+    if handle_admin_more(chat_id, action, parts):
+        return
 
     if action == "menu":
         show_admin_menu(chat_id)
@@ -2958,6 +2994,8 @@ def show_stats(chat_id):
         f"📍 مسلسلات تتابعها: {track_row['n'] if track_row else 0}",
     ]
 
+    lines.append(f"🏅 لقبك: {badge_for(counts.get('watched', 0))}")
+
     rated = rating_row["n"] if rating_row else 0
 
     if rated and rating_row["avg_rating"] is not None:
@@ -3145,6 +3183,9 @@ def handle_delete_rating(chat_id, parts, part):
 # ==================================================
 
 def handle_extra_callback(chat_id, data):
+    if handle_more_callback(chat_id, data):
+        return True
+
     parts = data.split(":")
     command = parts[0]
 
@@ -3239,6 +3280,9 @@ def menu_button_texts():
 
 
 def handle_extra_message(chat_id, text):
+    if handle_more_message(chat_id, text):
+        return True
+
     if text == "/myid":
         send_message(
             chat_id,
@@ -3285,6 +3329,1293 @@ def handle_extra_message(chat_id, text):
 
 
 # ==================================================
+# DASHBOARD, USERS, BROADCAST, ALERTS AND MORE (v4)
+# ==================================================
+
+import time
+import threading
+import traceback
+import urllib.error
+from datetime import datetime, timedelta
+
+
+def init_more_db():
+    with db() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                first_seen TEXT,
+                last_seen TEXT,
+                blocked INTEGER DEFAULT 0
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS search_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                query TEXT,
+                results INTEGER,
+                created TEXT
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS item_stats (
+                media_type TEXT,
+                item_id INTEGER,
+                title TEXT,
+                year TEXT DEFAULT '',
+                views INTEGER DEFAULT 0,
+                PRIMARY KEY(media_type, item_id)
+            )
+        """)
+
+
+init_more_db()
+
+BROADCAST_DRAFT = {}
+ERROR_THROTTLE = {}
+
+# ==================================================
+# LOW LEVEL TELEGRAM + ERROR ALERTS
+# ==================================================
+
+def telegram_raw(method, data):
+    """يرجع (نجح؟، رمز الاستجابة). لا يرمي أخطاء."""
+    if not BOT_TOKEN:
+        return False, 0
+
+    req = urllib.request.Request(
+        f"{TELEGRAM_API}/{method}",
+        data=json.dumps(data).encode("utf-8"),
+        headers={"Content-Type": "application/json"}
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            body = json.loads(response.read().decode("utf-8"))
+            return bool(body.get("ok")), 200
+    except urllib.error.HTTPError as e:
+        return False, e.code
+    except Exception:
+        return False, 0
+
+
+def report_error(source, message):
+    """يرسل تنبيه خطأ للأدمن (مرة كل 15 دقيقة لنفس المصدر)."""
+    try:
+        if not ADMIN_IDS:
+            return
+
+        now = time.time()
+        last = ERROR_THROTTLE.get(source, 0)
+
+        if now - last < 900:
+            return
+
+        ERROR_THROTTLE[source] = now
+
+        text = f"⚠️ خطأ في CINEMA WATCH\nالمصدر: {source}\n\n{str(message)[:700]}"
+
+        for admin_id in ADMIN_IDS:
+            telegram_raw("sendMessage", {"chat_id": admin_id, "text": text})
+    except Exception as e:
+        print("report_error failed:", e)
+
+# ==================================================
+# USERS + LOGS
+# ==================================================
+
+def track_user(update):
+    try:
+        source = None
+
+        if "callback_query" in update:
+            source = update["callback_query"].get("from")
+        elif "message" in update:
+            source = update["message"].get("from")
+
+        if not source or source.get("is_bot") or not source.get("id"):
+            return None
+
+        user_id = int(source["id"])
+        now = datetime.now().isoformat(timespec="seconds")
+
+        with db() as con:
+            con.execute("""
+                INSERT INTO bot_users(user_id, first_seen, last_seen, blocked)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(user_id)
+                DO UPDATE SET last_seen=excluded.last_seen, blocked=0
+            """, (user_id, now, now))
+
+        return user_id
+    except Exception as e:
+        print("track_user error:", e)
+        return None
+
+
+def log_search(chat_id, query, count):
+    try:
+        with db() as con:
+            con.execute("""
+                INSERT INTO search_log(query, results, created)
+                VALUES (?, ?, ?)
+            """, (
+                str(query).strip().lower()[:80],
+                int(count),
+                datetime.now().isoformat(timespec="seconds")
+            ))
+    except Exception as e:
+        print("log_search error:", e)
+
+
+def log_item_view(media_type, item_id, title, year):
+    try:
+        with db() as con:
+            con.execute("""
+                INSERT INTO item_stats(media_type, item_id, title, year, views)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(media_type, item_id)
+                DO UPDATE SET views=views+1, title=excluded.title, year=excluded.year
+            """, (media_type, item_id, title, year))
+    except Exception as e:
+        print("log_item_view error:", e)
+
+
+def known_title(media_type, item_id):
+    with db() as con:
+        row = con.execute("""
+            SELECT title FROM item_stats WHERE media_type=? AND item_id=?
+        """, (media_type, item_id)).fetchone()
+
+    if row and row["title"]:
+        return row["title"]
+
+    details = tmdb(f"/{media_type}/{item_id}")
+
+    if details:
+        return get_title(details, media_type)
+
+    return "عمل"
+
+# ==================================================
+# ADMIN DASHBOARD
+# ==================================================
+
+def show_admin_stats(chat_id):
+    clear_screen(chat_id)
+
+    today = date.today().isoformat()
+    week_ago = (date.today() - timedelta(days=7)).isoformat()
+
+    with db() as con:
+        def one(sql, params=()):
+            return con.execute(sql, params).fetchone()["n"]
+
+        total = one("SELECT COUNT(*) AS n FROM bot_users")
+        new_today = one(
+            "SELECT COUNT(*) AS n FROM bot_users WHERE substr(first_seen,1,10)=?",
+            (today,)
+        )
+        active_today = one(
+            "SELECT COUNT(*) AS n FROM bot_users WHERE substr(last_seen,1,10)=?",
+            (today,)
+        )
+        active_week = one(
+            "SELECT COUNT(*) AS n FROM bot_users WHERE substr(last_seen,1,10)>=?",
+            (week_ago,)
+        )
+        blocked = one("SELECT COUNT(*) AS n FROM bot_users WHERE blocked=1")
+
+        searches_today = one(
+            "SELECT COUNT(*) AS n FROM search_log WHERE substr(created,1,10)=?",
+            (today,)
+        )
+        searches_total = one("SELECT COUNT(*) AS n FROM search_log")
+
+        top_queries = con.execute("""
+            SELECT query, COUNT(*) AS n FROM search_log
+            GROUP BY query ORDER BY n DESC LIMIT 5
+        """).fetchall()
+
+        top_items = con.execute("""
+            SELECT title, year, views FROM item_stats
+            ORDER BY views DESC LIMIT 5
+        """).fetchall()
+
+        candidates = con.execute("""
+            SELECT media_type, title, year, views FROM item_stats
+            ORDER BY views DESC LIMIT 60
+        """).fetchall()
+
+        saved_total = one("SELECT COUNT(*) AS n FROM watchlist")
+        ratings_total = one("SELECT COUNT(*) AS n FROM user_ratings WHERE rating>0")
+        reviews_total = one(
+            "SELECT COUNT(*) AS n FROM user_ratings WHERE COALESCE(review,'')!=''"
+        )
+        custom_total = one("SELECT COUNT(*) AS n FROM custom_links")
+
+    missing = []
+
+    for row in candidates:
+        if row["media_type"] == "movie":
+            has_link = find_movie_url(row["title"], row["year"])
+        else:
+            has_link = find_series_url(row["title"])
+
+        if not has_link:
+            missing.append(row)
+
+        if len(missing) >= 8:
+            break
+
+    lines = [
+        "📊 <b>إحصائيات البوت</b>\n",
+        f"👥 المستخدمون: {total}",
+        f"🆕 جدد اليوم: {new_today}",
+        f"🟢 نشطون اليوم: {active_today}",
+        f"📅 نشطون آخر 7 أيام: {active_week}",
+        f"🚫 حظروا البوت: {blocked}",
+        f"\n🔎 عمليات البحث: اليوم {searches_today} · الكل {searches_total}",
+    ]
+
+    if top_queries:
+        lines.append("\n🔥 <b>أكثر ما بحثوا عنه:</b>")
+        for row in top_queries:
+            lines.append(f"• {esc(row['query'])} ({row['n']})")
+
+    if top_items:
+        lines.append("\n👁 <b>أكثر الأعمال مشاهدة في البوت:</b>")
+        for row in top_items:
+            year = f" ({esc(row['year'])})" if row["year"] else ""
+            lines.append(f"• {esc(row['title'])}{year} — {row['views']}")
+
+    if missing:
+        lines.append("\n🔗 <b>مطلوبة وبدون رابط مشاهدة:</b>")
+        for row in missing:
+            year = f" ({esc(row['year'])})" if row["media_type"] == "movie" else ""
+            lines.append(f"• {esc(row['title'])}{year} — {row['views']}")
+
+    lines.append(
+        f"\n📚 محفوظات المستخدمين: {saved_total}"
+        f"\n⭐ تقييمات: {ratings_total} · 📝 مراجعات: {reviews_total}"
+        f"\n🔗 روابط أضفتها من اللوحة: {custom_total}"
+    )
+
+    send_message(
+        chat_id,
+        "\n".join(lines)[:3900],
+        {"inline_keyboard": [
+            [{"text": "🔄 تحديث", "callback_data": "admin:stats"}],
+            [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+# ==================================================
+# BROADCAST
+# ==================================================
+
+def count_recipients():
+    with db() as con:
+        return con.execute(
+            "SELECT COUNT(*) AS n FROM bot_users WHERE blocked=0"
+        ).fetchone()["n"]
+
+
+def run_broadcast(admin_id, text):
+    with db() as con:
+        ids = [
+            row["user_id"] for row in con.execute(
+                "SELECT user_id FROM bot_users WHERE blocked=0"
+            ).fetchall()
+        ]
+
+    sent_count = 0
+    failed = 0
+    blocked_now = 0
+
+    for user_id in ids:
+        ok, code = telegram_raw("sendMessage", {
+            "chat_id": user_id,
+            "text": text,
+            "disable_web_page_preview": True
+        })
+
+        if ok:
+            sent_count += 1
+        else:
+            failed += 1
+
+            if code == 403:
+                blocked_now += 1
+
+                try:
+                    with db() as con:
+                        con.execute(
+                            "UPDATE bot_users SET blocked=1 WHERE user_id=?",
+                            (user_id,)
+                        )
+                except Exception as e:
+                    print("blocked update error:", e)
+
+        time.sleep(0.06)
+
+    telegram_raw("sendMessage", {
+        "chat_id": admin_id,
+        "text": (
+            "📢 انتهى إرسال الإعلان\n\n"
+            f"✅ وصل: {sent_count}\n"
+            f"❌ فشل: {failed}\n"
+            f"🚫 حظروا البوت: {blocked_now}"
+        )
+    })
+
+
+def handle_admin_more(chat_id, action, parts):
+    if action == "stats":
+        show_admin_stats(chat_id)
+        return True
+
+    if action == "bc":
+        PENDING_ACTION[chat_id] = {"type": "admin_broadcast"}
+        SEARCH_MODE[chat_id] = False
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            "📢 <b>إرسال إعلان</b>\n\n"
+            "اكتب نص الإعلان برسالة وحدة، وبعدها أعرض لك معاينة قبل الإرسال.\n"
+            f"عدد المستلمين الحالي: {count_recipients()}",
+            {"inline_keyboard": [[
+                {"text": "❌ إلغاء", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return True
+
+    if action == "bcsend":
+        text = BROADCAST_DRAFT.pop(chat_id, None)
+
+        if not text:
+            send_message(chat_id, "ما فيه إعلان جاهز للإرسال.")
+            return True
+
+        total = count_recipients()
+
+        threading.Thread(
+            target=run_broadcast,
+            args=(chat_id, text),
+            daemon=True
+        ).start()
+
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            f"⏳ بدأ إرسال الإعلان إلى {total} مستخدم.\n"
+            "راح يوصلك تقرير لما ينتهي.",
+            {"inline_keyboard": [[
+                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return True
+
+    return False
+
+# ==================================================
+# REMINDERS DELIVERY
+# ==================================================
+
+def deliver_due_reminders(user_id=None):
+    today = date.today().isoformat()
+
+    with db() as con:
+        if user_id is None:
+            rows = con.execute("""
+                SELECT user_id, media_type, item_id FROM reminders
+                WHERE notified=0 AND release_date<=? LIMIT 50
+            """, (today,)).fetchall()
+        else:
+            rows = con.execute("""
+                SELECT user_id, media_type, item_id FROM reminders
+                WHERE notified=0 AND release_date<=? AND user_id=? LIMIT 20
+            """, (today, user_id)).fetchall()
+
+    for row in rows:
+        with db() as con:
+            cursor = con.execute("""
+                UPDATE reminders SET notified=1
+                WHERE user_id=? AND media_type=? AND item_id=? AND notified=0
+            """, (row["user_id"], row["media_type"], row["item_id"]))
+            claimed = cursor.rowcount == 1
+
+        if not claimed:
+            continue
+
+        title = known_title(row["media_type"], row["item_id"])
+
+        ok, code = telegram_raw("sendMessage", {
+            "chat_id": row["user_id"],
+            "text": f"🔔 تذكير: نزل اليوم «{title}»",
+            "reply_markup": {"inline_keyboard": [[{
+                "text": "🎬 افتح العمل",
+                "callback_data": f"item:{row['media_type']}:{row['item_id']}:search:0"
+            }]]}
+        })
+
+        if not ok and code != 403:
+            with db() as con:
+                con.execute("""
+                    UPDATE reminders SET notified=0
+                    WHERE user_id=? AND media_type=? AND item_id=?
+                """, (row["user_id"], row["media_type"], row["item_id"]))
+
+
+def reminder_loop():
+    time.sleep(60)
+
+    while True:
+        try:
+            deliver_due_reminders()
+        except Exception as e:
+            print("Reminder loop error:", e)
+
+        time.sleep(1800)
+
+
+if BOT_TOKEN:
+    threading.Thread(target=reminder_loop, daemon=True).start()
+
+# ==================================================
+# SHARE LINK (DEEP LINK)
+# ==================================================
+
+BOT_USERNAME_CACHE = {"name": None}
+
+
+def get_bot_username():
+    if BOT_USERNAME_CACHE["name"]:
+        return BOT_USERNAME_CACHE["name"]
+
+    result = telegram("getMe")
+    name = (result.get("result") or {}).get("username")
+
+    if name:
+        BOT_USERNAME_CACHE["name"] = name
+
+    return name
+
+
+def share_button(media_type, item_id, title):
+    username = get_bot_username()
+
+    if not username:
+        return None
+
+    payload = ("m" if media_type == "movie" else "t") + str(item_id)
+    link = f"https://t.me/{username}?start={payload}"
+
+    url = "https://t.me/share/url?" + urllib.parse.urlencode({
+        "url": link,
+        "text": f"🎬 {title} — شاهد التفاصيل في CINEMA WATCH"
+    })
+
+    return {"text": "📤 شارك العمل", "url": url}
+
+# ==================================================
+# SEARCH HELPERS
+# ==================================================
+
+def has_arabic(text):
+    return bool(re.search(r"[\u0600-\u06FF]", str(text or "")))
+
+
+def search_people_buttons(query):
+    language = "ar" if has_arabic(query) else "en-US"
+
+    result = tmdb("/search/person", {
+        "query": query,
+        "include_adult": "false",
+        "page": 1
+    }, language=language)
+
+    buttons = []
+
+    for person in result.get("results", [])[:4]:
+        name = person.get("name")
+
+        if not name or not person.get("id"):
+            continue
+
+        if float(person.get("popularity", 0) or 0) < 10:
+            continue
+
+        buttons.append([{
+            "text": f"👤 {name}"[:60],
+            "callback_data": f"person:{person['id']}:n:0"
+        }])
+
+        if len(buttons) == 2:
+            break
+
+    return buttons
+
+# ==================================================
+# BROWSE BY GENRE
+# ==================================================
+
+BROWSE_GENRES = {
+    "movie": [
+        (28, "💥 أكشن"), (12, "🧭 مغامرة"), (16, "🎨 أنيميشن"),
+        (35, "😂 كوميدي"), (80, "🕵️ جريمة"), (18, "🎭 دراما"),
+        (10751, "👨‍👩‍👧 عائلي"), (14, "🧙 فانتازيا"), (27, "😱 رعب"),
+        (9648, "🔍 غموض"), (10749, "❤️ رومانسي"), (878, "🚀 خيال علمي"),
+        (53, "😰 إثارة"), (10752, "⚔️ حرب"), (99, "🎥 وثائقي"),
+        (36, "📜 تاريخي"),
+    ],
+    "tv": [
+        (10759, "💥 أكشن ومغامرة"), (16, "🎨 أنيميشن"), (35, "😂 كوميدي"),
+        (80, "🕵️ جريمة"), (99, "🎥 وثائقي"), (18, "🎭 دراما"),
+        (10751, "👨‍👩‍👧 عائلي"), (9648, "🔍 غموض"),
+        (10765, "🚀 خيال علمي وفانتازيا"), (10768, "⚔️ حرب وسياسة"),
+    ],
+}
+
+
+def show_browse_start(chat_id):
+    SEARCH_MODE[chat_id] = False
+    PENDING_ACTION.pop(chat_id, None)
+    clear_screen(chat_id)
+
+    send_message(
+        chat_id,
+        "🎭 <b>تصفح حسب النوع</b>\n\nوش تبغى تتصفح؟",
+        {"inline_keyboard": [
+            [
+                {"text": "🎬 أفلام", "callback_data": "gb:t:movie"},
+                {"text": "📺 مسلسلات", "callback_data": "gb:t:tv"}
+            ],
+            [{"text": "⬅️ رجوع", "callback_data": "recommendmenu"}]
+        ]}
+    )
+
+
+def show_browse_genres(chat_id, media_type):
+    clear_screen(chat_id)
+
+    genres = BROWSE_GENRES[media_type]
+    buttons = []
+    row = []
+
+    for genre_id, label in genres:
+        row.append({
+            "text": label,
+            "callback_data": f"gb:l:{media_type}:{genre_id}:1"
+        })
+
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+
+    if row:
+        buttons.append(row)
+
+    buttons.append([
+        {"text": "⬅️ رجوع", "callback_data": "gb:start"},
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    send_message(
+        chat_id,
+        "🎭 <b>اختر النوع:</b>",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_browse_list(chat_id, media_type, genre_id, page):
+    clear_screen(chat_id)
+
+    page = max(1, min(page, 10))
+    api_page = (page - 1) // 2 + 1
+    offset = ((page - 1) % 2) * 10
+
+    result = tmdb(f"/discover/{media_type}", {
+        "with_genres": genre_id,
+        "sort_by": "vote_average.desc",
+        "vote_count.gte": 500 if media_type == "movie" else 200,
+        "include_adult": "false",
+        "page": api_page
+    })
+
+    items = result.get("results", [])[offset:offset + 10]
+
+    if not items:
+        send_message(
+            chat_id,
+            "ما لقيت أعمال لهذا النوع.",
+            {"inline_keyboard": [[
+                {"text": "⬅️ رجوع", "callback_data": f"gb:t:{media_type}"}
+            ]]}
+        )
+        return
+
+    buttons = []
+
+    for index, item in enumerate(items, start=(page - 1) * 10 + 1):
+        title = get_title(item, media_type)
+        rating = float(item.get("vote_average", 0) or 0)
+
+        buttons.append([{
+            "text": f"{index}. {title} ⭐ {rating:.1f}"[:60],
+            "callback_data": f"item:{media_type}:{item['id']}:gb{genre_id}:{page}"
+        }])
+
+    navigation = []
+
+    if page > 1:
+        navigation.append({
+            "text": "⬅️ السابق",
+            "callback_data": f"gb:l:{media_type}:{genre_id}:{page - 1}"
+        })
+
+    if page < 10 and len(items) == 10:
+        navigation.append({
+            "text": "التالي ➡️",
+            "callback_data": f"gb:l:{media_type}:{genre_id}:{page + 1}"
+        })
+
+    if navigation:
+        buttons.append(navigation)
+
+    buttons.append([
+        {"text": "⬅️ الأنواع", "callback_data": f"gb:t:{media_type}"},
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    label = next(
+        (name for gid, name in BROWSE_GENRES[media_type] if gid == genre_id),
+        "النوع"
+    )
+
+    send_message(
+        chat_id,
+        f"{label} — الأعلى تقييمًا\nالصفحة {page}\n\nاختر العمل:",
+        {"inline_keyboard": buttons}
+    )
+
+# ==================================================
+# BROWSE BY DECADE
+# ==================================================
+
+DECADES = [
+    (1950, "🕰 الخمسينات"), (1960, "🕰 الستينات"), (1970, "🕰 السبعينات"),
+    (1980, "📼 الثمانينات"), (1990, "📀 التسعينات"), (2000, "💿 الألفينات"),
+    (2010, "📱 عقد 2010"), (2020, "🎞 عقد 2020"),
+]
+
+
+def show_decades_menu(chat_id):
+    SEARCH_MODE[chat_id] = False
+    PENDING_ACTION.pop(chat_id, None)
+    clear_screen(chat_id)
+
+    buttons = []
+    row = []
+
+    for decade, label in DECADES:
+        row.append({"text": label, "callback_data": f"dc:l:{decade}:1"})
+
+        if len(row) == 2:
+            buttons.append(row)
+            row = []
+
+    if row:
+        buttons.append(row)
+
+    buttons.append([
+        {"text": "⬅️ رجوع", "callback_data": "recommendmenu"},
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    send_message(
+        chat_id,
+        "🕰 <b>أفضل أفلام كل عقد</b>\n\nاختر العقد:",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_decade_list(chat_id, decade, page):
+    clear_screen(chat_id)
+
+    if decade not in [d for d, _ in DECADES]:
+        show_decades_menu(chat_id)
+        return
+
+    page = max(1, min(page, 10))
+    api_page = (page - 1) // 2 + 1
+    offset = ((page - 1) % 2) * 10
+
+    result = tmdb("/discover/movie", {
+        "primary_release_date.gte": f"{decade}-01-01",
+        "primary_release_date.lte": f"{decade + 9}-12-31",
+        "sort_by": "vote_average.desc",
+        "vote_count.gte": 1000,
+        "include_adult": "false",
+        "page": api_page
+    })
+
+    items = result.get("results", [])[offset:offset + 10]
+
+    if not items:
+        send_message(
+            chat_id,
+            "ما لقيت أفلام لهذا العقد.",
+            {"inline_keyboard": [[
+                {"text": "⬅️ رجوع", "callback_data": "dc:menu"}
+            ]]}
+        )
+        return
+
+    buttons = []
+
+    for index, item in enumerate(items, start=(page - 1) * 10 + 1):
+        title = get_title(item, "movie")
+        rating = float(item.get("vote_average", 0) or 0)
+        year = get_year(item, "movie")
+
+        buttons.append([{
+            "text": f"{index}. {title} ({year}) ⭐ {rating:.1f}"[:60],
+            "callback_data": f"item:movie:{item['id']}:dc{decade}:{page}"
+        }])
+
+    navigation = []
+
+    if page > 1:
+        navigation.append({
+            "text": "⬅️ السابق",
+            "callback_data": f"dc:l:{decade}:{page - 1}"
+        })
+
+    if page < 10 and len(items) == 10:
+        navigation.append({
+            "text": "التالي ➡️",
+            "callback_data": f"dc:l:{decade}:{page + 1}"
+        })
+
+    if navigation:
+        buttons.append(navigation)
+
+    buttons.append([
+        {"text": "⬅️ العقود", "callback_data": "dc:menu"},
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    send_message(
+        chat_id,
+        f"🕰 أفلام عقد {decade} — الأعلى تقييمًا\nالصفحة {page}\n\nاختر العمل:",
+        {"inline_keyboard": buttons}
+    )
+
+# ==================================================
+# DAILY PICK
+# ==================================================
+
+DAILY_CACHE = {}
+
+
+def show_daily_pick(chat_id):
+    today = date.today().isoformat()
+    picked = DAILY_CACHE.get(today)
+
+    if not picked:
+        rng = random.Random(today)
+        media_type = rng.choice(["movie", "tv"])
+
+        result = tmdb(f"/trending/{media_type}/week")
+        items = [
+            item for item in result.get("results", [])
+            if float(item.get("vote_average", 0) or 0) >= 6.5
+        ]
+
+        if not items:
+            send_message(chat_id, "تعذر تحديد عمل اليوم حاليًا، جرّب بعد شوي.")
+            return
+
+        item = rng.choice(items)
+        picked = (media_type, int(item["id"]))
+        DAILY_CACHE.clear()
+        DAILY_CACHE[today] = picked
+
+    show_details(chat_id, picked[0], picked[1], "daily", 0)
+
+# ==================================================
+# PERSONAL RECOMMENDATIONS
+# ==================================================
+
+def show_personal_recs(chat_id):
+    clear_screen(chat_id)
+
+    with db() as con:
+        rated = con.execute("""
+            SELECT media_type, item_id FROM user_ratings
+            WHERE user_id=? AND rating>=4 ORDER BY rowid DESC LIMIT 4
+        """, (chat_id,)).fetchall()
+
+        favs = con.execute("""
+            SELECT media_type, item_id FROM watchlist
+            WHERE user_id=? AND status='fav' ORDER BY rowid DESC LIMIT 4
+        """, (chat_id,)).fetchall()
+
+        known_rows = con.execute("""
+            SELECT media_type, item_id FROM watchlist WHERE user_id=?
+            UNION
+            SELECT media_type, item_id FROM user_ratings WHERE user_id=?
+        """, (chat_id, chat_id)).fetchall()
+
+    seeds = []
+
+    for row in list(rated) + list(favs):
+        key = (row["media_type"], row["item_id"])
+
+        if key not in seeds:
+            seeds.append(key)
+
+    seeds = seeds[:4]
+
+    if not seeds:
+        send_message(
+            chat_id,
+            "✨ عشان أرشح لك أعمال تناسبك، قيّم أعمال 4 نجوم فأكثر "
+            "أو أضف أعمال للمفضلة.",
+            {"inline_keyboard": [[
+                {"text": "⬅️ رجوع", "callback_data": "recommendmenu"},
+                {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+            ]]}
+        )
+        return
+
+    known = {(row["media_type"], row["item_id"]) for row in known_rows}
+    scores = {}
+
+    for media_type, item_id in seeds:
+        result = tmdb(f"/{media_type}/{item_id}/recommendations")
+
+        for item in result.get("results", []):
+            key = (media_type, item.get("id"))
+
+            if key in known or not item.get("id"):
+                continue
+
+            entry = scores.setdefault(key, {"count": 0, "item": item})
+            entry["count"] += 1
+
+    ranked = sorted(
+        scores.items(),
+        key=lambda pair: (
+            pair[1]["count"],
+            float(pair[1]["item"].get("vote_average", 0) or 0)
+        ),
+        reverse=True
+    )[:8]
+
+    if not ranked:
+        send_message(
+            chat_id,
+            "ما لقيت ترشيحات جديدة حاليًا، جرّب بعد ما تضيف أعمال أكثر.",
+            {"inline_keyboard": [[
+                {"text": "⬅️ رجوع", "callback_data": "recommendmenu"}
+            ]]}
+        )
+        return
+
+    buttons = []
+
+    for (media_type, item_id), entry in ranked:
+        item = entry["item"]
+        title = get_title(item, media_type)
+        rating = float(item.get("vote_average", 0) or 0)
+
+        buttons.append([{
+            "text": f"{title} ⭐ {rating:.1f}"[:60],
+            "callback_data": f"item:{media_type}:{item_id}:recfor:0"
+        }])
+
+    buttons.append([
+        {"text": "⬅️ رجوع", "callback_data": "recommendmenu"},
+        {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+    ])
+
+    send_message(
+        chat_id,
+        "✨ <b>مخصصة لك</b>\n\n"
+        "اخترتها بناءً على أعمالك المفضلة والمقيّمة بدرجة عالية:",
+        {"inline_keyboard": buttons}
+    )
+
+# ==================================================
+# TRIVIA GAME
+# ==================================================
+
+QUIZ_STATE = {}
+QUIZ_ROUNDS = 5
+
+
+def new_quiz_question():
+    for _ in range(4):
+        result = tmdb("/movie/top_rated", {"page": random.randint(1, 10)})
+
+        movies = [
+            movie for movie in result.get("results", [])
+            if movie.get("release_date") and movie.get("title")
+        ]
+
+        random.shuffle(movies)
+
+        picked = []
+        years = set()
+        titles = set()
+
+        for movie in movies:
+            year = movie["release_date"][:4]
+
+            if year in years or movie["title"] in titles:
+                continue
+
+            years.add(year)
+            titles.add(movie["title"])
+            picked.append(movie)
+
+            if len(picked) == 4:
+                break
+
+        if len(picked) < 4:
+            continue
+
+        kind = random.choice(["oldest", "newest", "rated"])
+
+        if kind == "oldest":
+            text = "🎞 أي فيلم صدر أولًا؟"
+            correct = min(range(4), key=lambda i: picked[i]["release_date"])
+        elif kind == "newest":
+            text = "🎞 أي فيلم هو الأحدث؟"
+            correct = max(range(4), key=lambda i: picked[i]["release_date"])
+        else:
+            ratings = [float(m.get("vote_average", 0) or 0) for m in picked]
+
+            if ratings.count(max(ratings)) > 1:
+                continue
+
+            text = "⭐ أي فيلم تقييمه الأعلى على TMDB؟"
+            correct = ratings.index(max(ratings))
+
+        explain = "\n".join(
+            f"• {m['title']} — {m['release_date'][:4]} — "
+            f"⭐ {float(m.get('vote_average', 0) or 0):.1f}"
+            for m in picked
+        )
+
+        return {
+            "text": text,
+            "options": [m["title"] for m in picked],
+            "correct": correct,
+            "explain": explain,
+            "answered": False
+        }
+
+    return None
+
+
+def show_quiz_question(chat_id):
+    state = QUIZ_STATE.get(chat_id)
+
+    if not state:
+        return
+
+    question = new_quiz_question()
+
+    if not question:
+        send_message(chat_id, "تعذر تحميل سؤال حاليًا، جرّب بعد شوي.")
+        return
+
+    state["current"] = question
+    clear_screen(chat_id)
+
+    buttons = [
+        [{"text": option[:60], "callback_data": f"quiz:pick:{index}"}]
+        for index, option in enumerate(question["options"])
+    ]
+
+    buttons.append([{"text": "🏠 الرئيسية", "callback_data": "main_menu"}])
+
+    send_message(
+        chat_id,
+        f"🎮 <b>تحدي المعلومات</b>\n"
+        f"السؤال {state['n']} من {QUIZ_ROUNDS} · نقاطك: {state['score']}\n\n"
+        f"{esc(question['text'])}",
+        {"inline_keyboard": buttons}
+    )
+
+
+def handle_quiz_callback(chat_id, parts):
+    action = parts[1] if len(parts) > 1 else "start"
+
+    if action == "start":
+        QUIZ_STATE[chat_id] = {"n": 1, "score": 0, "current": None}
+        show_quiz_question(chat_id)
+        return
+
+    state = QUIZ_STATE.get(chat_id)
+
+    if not state:
+        QUIZ_STATE[chat_id] = {"n": 1, "score": 0, "current": None}
+        show_quiz_question(chat_id)
+        return
+
+    if action == "pick" and len(parts) == 3 and parts[2].isdigit():
+        question = state.get("current")
+
+        if not question or question["answered"]:
+            return
+
+        question["answered"] = True
+        chosen = int(parts[2])
+        correct = question["correct"]
+
+        if chosen == correct:
+            state["score"] += 1
+            verdict = "✅ إجابة صحيحة!"
+        else:
+            verdict = f"❌ غلط. الصح: {esc(question['options'][correct])}"
+
+        next_label = "🏁 النتيجة" if state["n"] >= QUIZ_ROUNDS else "➡️ السؤال التالي"
+
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            f"{verdict}\n\n{esc(question['explain'])}",
+            {"inline_keyboard": [
+                [{"text": next_label, "callback_data": "quiz:next"}],
+                [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
+            ]}
+        )
+        return
+
+    if action == "next":
+        question = state.get("current")
+
+        if question and not question["answered"]:
+            return
+
+        if state["n"] >= QUIZ_ROUNDS:
+            score = state["score"]
+            QUIZ_STATE.pop(chat_id, None)
+
+            if score == QUIZ_ROUNDS:
+                comment = "🏆 ممتاز! أنت موسوعة سينمائية"
+            elif score >= 3:
+                comment = "👏 جميل، معلوماتك قوية"
+            else:
+                comment = "🎬 حاول مرة ثانية، تتحسن"
+
+            clear_screen(chat_id)
+
+            send_message(
+                chat_id,
+                f"🏁 <b>انتهى التحدي</b>\n\nنتيجتك: {score} من {QUIZ_ROUNDS}\n{comment}",
+                {"inline_keyboard": [
+                    [{"text": "🔄 جولة جديدة", "callback_data": "quiz:start"}],
+                    [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
+                ]}
+            )
+            return
+
+        state["n"] += 1
+        show_quiz_question(chat_id)
+
+# ==================================================
+# EXPORT LIST AS TEXT + BADGES
+# ==================================================
+
+def badge_for(watched_count):
+    if watched_count >= 100:
+        return "👑 أسطورة السينما"
+    if watched_count >= 50:
+        return "🎭 ناقد سينمائي"
+    if watched_count >= 20:
+        return "🎬 عاشق سينما"
+    if watched_count >= 5:
+        return "🍿 متفرج نشيط"
+    return "🎞 مبتدئ"
+
+
+def show_export_list(chat_id):
+    clear_screen(chat_id)
+
+    sections = [
+        ("📌 أبغى أشوفه", "want"),
+        ("✅ شاهدته", "watched"),
+        ("❤️ المفضلة", "fav"),
+    ]
+
+    lines = ["📤 <b>قائمتي</b>\n"]
+    lookups_left = 12
+    any_items = False
+
+    for label, status in sections:
+        rows = get_watchlist(chat_id, status)[:15]
+
+        if not rows:
+            continue
+
+        any_items = True
+        lines.append(f"\n{label}")
+
+        for row in rows:
+            with db() as con:
+                cached = con.execute("""
+                    SELECT title FROM item_stats WHERE media_type=? AND item_id=?
+                """, (row["media_type"], row["item_id"])).fetchone()
+
+            if cached and cached["title"]:
+                title = cached["title"]
+            elif lookups_left > 0:
+                lookups_left -= 1
+                title = known_title(row["media_type"], row["item_id"])
+            else:
+                title = f"({media_label(row['media_type'])} #{row['item_id']})"
+
+            rating = get_user_rating(chat_id, row["media_type"], row["item_id"])
+            stars = (
+                " " + "⭐" * rating["rating"]
+                if rating and rating["rating"]
+                else ""
+            )
+
+            lines.append(f"• {esc(title)}{stars}")
+
+    if not any_items:
+        send_message(
+            chat_id,
+            "قوائمك فاضية حاليًا.",
+            {"inline_keyboard": [[
+                {"text": "⬅️ رجوع", "callback_data": "watchmenu"}
+            ]]}
+        )
+        return
+
+    lines.append("\nانسخ القائمة وأرسلها لأي أحد 🎬")
+
+    send_message(
+        chat_id,
+        "\n".join(lines)[:3900],
+        {"inline_keyboard": [[
+            {"text": "⬅️ رجوع", "callback_data": "watchmenu"},
+            {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+        ]]}
+    )
+
+# ==================================================
+# ROUTERS FOR THE NEW FEATURES
+# ==================================================
+
+def handle_more_callback(chat_id, data):
+    parts = data.split(":")
+    command = parts[0]
+
+    if data == "daily":
+        show_daily_pick(chat_id)
+        return True
+
+    if data == "recfor":
+        show_personal_recs(chat_id)
+        return True
+
+    if data == "exportlist":
+        show_export_list(chat_id)
+        return True
+
+    if command == "quiz":
+        handle_quiz_callback(chat_id, parts)
+        return True
+
+    if command == "gb":
+        action = parts[1] if len(parts) > 1 else "start"
+
+        if action == "start":
+            show_browse_start(chat_id)
+        elif action == "t" and len(parts) == 3 and valid_media(parts[2]):
+            show_browse_genres(chat_id, parts[2])
+        elif (
+            action == "l" and len(parts) == 5 and valid_media(parts[2])
+            and parts[3].isdigit() and parts[4].isdigit()
+        ):
+            show_browse_list(chat_id, parts[2], int(parts[3]), int(parts[4]))
+        else:
+            show_browse_start(chat_id)
+
+        return True
+
+    if command == "dc":
+        action = parts[1] if len(parts) > 1 else "menu"
+
+        if (
+            action == "l" and len(parts) == 4
+            and parts[2].isdigit() and parts[3].isdigit()
+        ):
+            show_decade_list(chat_id, int(parts[2]), int(parts[3]))
+        else:
+            show_decades_menu(chat_id)
+
+        return True
+
+    return False
+
+
+def handle_more_message(chat_id, text):
+    if text.startswith("/start "):
+        payload = text.split(" ", 1)[1].strip()
+
+        show_main_menu(chat_id)
+
+        if re.fullmatch(r"[mt]\d{1,9}", payload):
+            media_type = "movie" if payload[0] == "m" else "tv"
+            show_details(chat_id, media_type, int(payload[1:]), "search", 0)
+
+        return True
+
+    pending = PENDING_ACTION.get(chat_id)
+
+    if pending and pending.get("type") == "admin_broadcast":
+        if (
+            text in menu_button_texts()
+            or text.startswith("/")
+            or not is_admin(chat_id)
+        ):
+            PENDING_ACTION.pop(chat_id, None)
+            return False
+
+        PENDING_ACTION.pop(chat_id, None)
+        BROADCAST_DRAFT[chat_id] = text[:3500]
+
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            "📢 <b>معاينة الإعلان:</b>\n\n"
+            f"{esc(text[:3500])}\n\n"
+            f"سيُرسل إلى {count_recipients()} مستخدم.",
+            {"inline_keyboard": [
+                [{"text": "✅ إرسال للجميع", "callback_data": "admin:bcsend"}],
+                [{"text": "❌ إلغاء", "callback_data": "admin:menu"}]
+            ]}
+        )
+        return True
+
+    return False
+
+
+# ==================================================
 # CALLBACK HANDLER
 # ==================================================
 
@@ -3306,7 +4637,9 @@ def handle_callback(callback):
         )
         return
 
-    answer_callback(callback_id)
+    # رسائل التأكيد (save / remind) تُرسل ردها الخاص، فلا نجيب عليها مرتين
+    if not data.startswith(("save:", "remind:")):
+        answer_callback(callback_id)
 
     if handle_extra_callback(chat_id, data):
         return
@@ -3631,8 +4964,15 @@ def webhook():
             return jsonify({"ok": False}), 403
 
     update = request.get_json(silent=True) or {}
+    user_id = track_user(update)
 
     try:
+        if user_id:
+            try:
+                deliver_due_reminders(user_id)
+            except Exception as reminder_error:
+                print("Reminder error:", reminder_error)
+
         if "callback_query" in update:
             handle_callback(update["callback_query"])
 
@@ -3641,6 +4981,7 @@ def webhook():
 
     except Exception as e:
         print("Update error:", e)
+        report_error("Update", f"{e}\n{traceback.format_exc()[-500:]}")
 
     return jsonify({"ok": True})
 
