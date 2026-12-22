@@ -27,6 +27,7 @@ TMDB_IMAGE = "https://image.tmdb.org/t/p/w500"
 DB_PATH = os.getenv("DB_PATH", "cinema_watch.db")
 # قناة النشر التلقائي؛ اجعل البوت مشرفًا فيها مع صلاحية نشر الرسائل.
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@cinemawatchksa")
+DELETE_USER_MESSAGES = os.getenv("DELETE_USER_MESSAGES", "1") != "0"
 
 ACTIVE_MESSAGES = {}
 SEARCH_MODE = {}
@@ -430,7 +431,9 @@ def get_letterboxd_rating(item_id):
 def main_keyboard():
     return {
         "keyboard": [
-            [{"text": "🔎 بحث"}],
+            [{"text": "🔎 بحث"}, {"text": "🔎 بحث متقدم"}],
+            [{"text": "🏢 استوديوهات وشبكات"}],
+            [{"text": "🏆 الأفضل هذا الأسبوع"}, {"text": "🏆 الأفضل هذا الشهر"}],
             [{"text": "🔥 أفضل 50 فيلم"},
              {"text": "🔥 أفضل 50 مسلسل"}],
             [{"text": "✨ شاهد الحصري!"}],
@@ -1037,24 +1040,10 @@ def get_user_rating(user_id, media_type, item_id):
 
 def show_rating_buttons(chat_id, media_type, item_id):
     clear_screen(chat_id)
-
-    buttons = []
-
-    for rating in range(1, 6):
-        buttons.append([{
-            "text": "⭐" * rating,
-            "callback_data": f"rate:{media_type}:{item_id}:{rating}"
-        }])
-
-    buttons.append([
-        {"text": "⬅️ رجوع", "callback_data": f"item:{media_type}:{item_id}:search:0"}
-    ])
-
-    send_message(
-        chat_id,
-        "⭐ <b>قيّم العمل من 5 نجوم:</b>",
-        {"inline_keyboard": buttons}
-    )
+    buttons = [[{"text": f"{half/2:g}/10 ⭐", "callback_data": f"rate:{media_type}:{item_id}:{half}"}]
+               for half in range(1,21)]
+    buttons.append([{"text": "⬅️ رجوع", "callback_data": f"item:{media_type}:{item_id}:search:0"}])
+    send_message(chat_id, "⭐ <b>اختر تقييمك من 0.5 إلى 10:</b>", {"inline_keyboard": buttons})
 
 
 def show_my_ratings(chat_id):
@@ -1379,7 +1368,7 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
     user_rating = get_user_rating(chat_id, media_type, item_id)
 
     user_rating_text = (
-        "⭐" * user_rating["rating"]
+        f"{float(user_rating['rating'])/2:g}/10 ⭐"
         if user_rating and user_rating["rating"]
         else "لم تقيّمه"
     )
@@ -1417,6 +1406,9 @@ def show_details(chat_id, media_type, item_id, origin="search", page=0):
             {"text": "🎯 أعمال مشابهة", "callback_data": f"similar:{media_type}:{item_id}"}
         ]
     ]
+
+    if media_type == "tv":
+        buttons.append([{"text": "⭐ تقييم حلقة", "callback_data": f"eprmenu:{item_id}"}])
 
     # زر مشاهدة يظهر لكل عمل.
     # إذا لم يوجد رابط، يظهر تنبيه بعد الضغط عليه.
@@ -1764,6 +1756,7 @@ def show_admin_menu(chat_id):
         {"inline_keyboard": [
             [{"text": "📊 إحصائيات البوت", "callback_data": "admin:stats"}],
             [{"text": "📢 إرسال إعلان", "callback_data": "admin:bc"}],
+            [{"text": "🗳 نشر استفتاء بالقناة", "callback_data": "admin:poll"}],
             [{"text": "💾 نسخة احتياطية الآن", "callback_data": "admin:backup"}],
             [{"text": "📥 الرسائل والاقتراحات", "callback_data": "admin:fb"}],
             [{"text": "🕒 الإعلانات المجدولة", "callback_data": "admin:schl"}],
@@ -1983,6 +1976,10 @@ def handle_admin_callback(chat_id, parts):
         return
 
     action = parts[1] if len(parts) > 1 else "menu"
+
+    if action == "poll":
+        start_channel_poll(chat_id)
+        return
 
     if handle_admin_more(chat_id, action, parts):
         return
@@ -3378,6 +3375,23 @@ def handle_extra_callback(chat_id, data):
     parts = data.split(":")
     command = parts[0]
 
+    if command == "eprmenu" and len(parts)==2 and parts[1].isdigit():
+        show_episode_seasons(chat_id,int(parts[1])); return True
+    if command == "eprseason" and len(parts)==3 and all(x.isdigit() for x in parts[1:]):
+        show_episode_list(chat_id,int(parts[1]),int(parts[2])); return True
+    if command == "eprchoose" and len(parts)==4 and all(x.isdigit() for x in parts[1:]):
+        episode_rating_prompt(chat_id,*map(int,parts[1:])); return True
+    if command == "epr" and len(parts)==5 and all(x.isdigit() for x in parts[1:]):
+        tv,season,episode,half=map(int,parts[1:])
+        save_episode_rating(chat_id,tv,season,episode,half/2)
+        send_message(chat_id,f"تم حفظ تقييم الحلقة: {half/2:g}/10 ⭐"); return True
+    if data == "studio:new":
+        show_studio_prompt(chat_id); return True
+    if data == "rank:week":
+        show_community_rankings(chat_id,"week"); return True
+    if data == "rank:month":
+        show_community_rankings(chat_id,"month"); return True
+
     if data == "colmenu":
         show_collections_menu(chat_id)
         return True
@@ -3530,6 +3544,15 @@ from datetime import datetime, timedelta
 
 def init_more_db():
     with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS episode_ratings (
+            user_id INTEGER NOT NULL, tv_id INTEGER NOT NULL,
+            season_number INTEGER NOT NULL, episode_number INTEGER NOT NULL,
+            rating REAL NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(user_id,tv_id,season_number,episode_number))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS community_votes (
+            user_id INTEGER NOT NULL, media_type TEXT NOT NULL, item_id INTEGER NOT NULL,
+            rating REAL NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(user_id,media_type,item_id))""")
         con.execute("""
             CREATE TABLE IF NOT EXISTS bot_users (
                 user_id INTEGER PRIMARY KEY,
@@ -5724,7 +5747,7 @@ def publish_new_watch_link(kind, title, year, url):
         availability_text = "أُضيف رابط مشاهدة إلى مكتبة CinemaWatchksa"
         if item and item.get("id"):
             provider_data = tmdb(f"/{kind}/{item['id']}/watch/providers").get("results", {})
-            sa = provider_data.get("SA") or provider_data.get("US") or {}
+            sa = provider_data.get("SA") or {}
             provider_names = []
             for provider_group in ("flatrate", "rent", "buy", "ads", "free"):
                 provider_names.extend(x.get("provider_name", "") for x in sa.get(provider_group, []) if x.get("provider_name"))
@@ -5794,6 +5817,7 @@ def insert_custom_link(kind, title, year, url):
     except sqlite3.IntegrityError:
         return "exists"
 
+    publish_new_watch_link(kind, title, year, url)
     return "added"
 
 
@@ -6293,6 +6317,154 @@ if BOT_TOKEN:
     threading.Thread(target=background_loop, daemon=True).start()
 
 
+
+# ==================================================
+# USER REQUESTED FEATURES: ADVANCED SEARCH / STUDIOS / RANKINGS / EPISODES / POLLS
+# ==================================================
+
+def show_advanced_search(chat_id):
+    PENDING_ACTION[chat_id] = {"type": "advanced_search"}
+    clear_screen(chat_id)
+    send_message(chat_id,
+        "🔎 <b>البحث المتقدم</b>\n\n"
+        "اكتب وصف الحبكة أو اسم العمل، ويمكنك إضافة الفلاتر بهذا الشكل:\n"
+        "<code>فيلم عن السفر عبر الزمن | السنة=2020 | النوع=خيال علمي | التقييم=7</code>\n\n"
+        "الفلاتر: السنة، النوع، الحد الأدنى للتقييم من 10.")
+
+
+def advanced_search(chat_id, raw):
+    parts=[x.strip() for x in raw.split("|") if x.strip()]
+    query=parts[0] if parts else raw.strip()
+    year=""; genre=""; minimum=0.0
+    for part in parts[1:]:
+        if "=" not in part: continue
+        k,v=[x.strip() for x in part.split("=",1)]
+        k=k.lower()
+        if k in ("السنة","year"): year=v[:4]
+        elif k in ("النوع","genre"): genre=v
+        elif k in ("التقييم","rating","الحد الأدنى للتقييم"):
+            try: minimum=max(0,min(10,float(v)))
+            except ValueError: pass
+    results=[]
+    for kind in ("movie","tv"):
+        params={"query":query,"include_adult":"false","page":1}
+        if year: params["year" if kind=="movie" else "first_air_date_year"]=year
+        data=tmdb(f"/search/{kind}",params,language="ar")
+        if not data.get("results"):
+            data=tmdb(f"/search/{kind}",params,language="en-US")
+        for item in data.get("results",[]):
+            rating=float(item.get("vote_average") or 0)
+            if rating < minimum: continue
+            if genre:
+                genres=tmdb(f"/genre/{kind}/list",language="ar").get("genres",[])
+                gid=next((g["id"] for g in genres if genre.lower() in g.get("name","").lower()),None)
+                if gid and gid not in item.get("genre_ids",[]): continue
+            item["media_type"]=kind
+            results.append(item)
+    terms=[t.lower() for t in re.findall(r"[\w']+",query) if len(t)>2]
+    results.sort(key=lambda x: sum(t in (get_title(x,x["media_type"])+" "+(x.get("overview") or "")).lower() for t in terms),reverse=True)
+    clear_screen(chat_id)
+    LAST_SEARCH[chat_id]=[{"id":x["id"],"media_type":x["media_type"],"title":get_title(x,x["media_type"]),
+        "year":get_year(x,x["media_type"]),"rating":x.get("vote_average",0),"poster":x.get("poster_path")} for x in results[:10]]
+    log_search(chat_id,query,len(results))
+    if not LAST_SEARCH[chat_id]:
+        send_message(chat_id,"ما لقيت نتائج. جرّب وصفًا أو فلاتر أوسع.")
+        return
+    send_message(chat_id,f"🔎 <b>نتائج البحث:</b> {esc(query)}")
+    for item in LAST_SEARCH[chat_id]:
+        caption=f"🎬 <b>{esc(item['title'])}</b> ({esc(item['year'])})\n⭐ {float(item['rating'] or 0):.1f}/10"
+        kb={"inline_keyboard":[[{"text":"عرض التفاصيل","callback_data":f"item:{item['media_type']}:{item['id']}:search:0"}]]}
+        photo=TMDB_IMAGE+item["poster"] if item.get("poster") else None
+        send_photo(chat_id,photo,caption,kb) if photo else send_message(chat_id,caption,kb)
+
+
+def show_studio_prompt(chat_id):
+    PENDING_ACTION[chat_id]={"type":"studio_search"}
+    clear_screen(chat_id)
+    send_message(chat_id,"🏢 اكتب اسم الاستوديو أو الشبكة: Marvel Studios أو A24 أو Netflix.")
+
+
+def studio_results(chat_id,name):
+    clear_screen(chat_id)
+    buttons=[]; label=name
+    companies=tmdb("/search/company",{"query":name,"page":1}).get("results",[])
+    if companies:
+        c=companies[0]; label=c.get("name",name)
+        for kind in ("movie","tv"):
+            data=tmdb(f"/discover/{kind}",{"with_companies":int(c["id"]),"sort_by":"popularity.desc","page":1})
+            for item in data.get("results",[])[:5]:
+                buttons.append([{"text":f"{get_title(item,kind)} · {get_year(item,kind)}"[:60],
+                    "callback_data":f"item:{kind}:{item['id']}:search:0"}])
+    else:
+        networks=tmdb("/search/network",{"query":name,"page":1}).get("results",[])
+        if networks:
+            n=networks[0]; label=n.get("name",name)
+            data=tmdb("/discover/tv",{"with_networks":int(n["id"]),"sort_by":"popularity.desc","page":1})
+            for item in data.get("results",[])[:10]:
+                buttons.append([{"text":f"{get_title(item,'tv')} · {get_year(item,'tv')}"[:60],
+                    "callback_data":f"item:tv:{item['id']}:search:0"}])
+    if not buttons:
+        send_message(chat_id,"ما لقيت أعمالًا لهذا الاستوديو أو الشبكة في TMDB.")
+        return
+    buttons.append([{"text":"بحث جديد","callback_data":"studio:new"},{"text":"الرئيسية","callback_data":"main_menu"}])
+    send_message(chat_id,f"🏢 <b>{esc(label)}</b>\nأبرز الأعمال:",{"inline_keyboard":buttons})
+
+
+def save_episode_rating(user_id,tv_id,season,episode,rating):
+    with db() as con:
+        con.execute("""INSERT INTO episode_ratings(user_id,tv_id,season_number,episode_number,rating)
+            VALUES(?,?,?,?,?) ON CONFLICT(user_id,tv_id,season_number,episode_number)
+            DO UPDATE SET rating=excluded.rating,updated_at=CURRENT_TIMESTAMP""",
+            (user_id,tv_id,season,episode,rating))
+
+
+def episode_rating_prompt(chat_id,tv_id,season,episode):
+    buttons=[[{"text":f"{x/2:g}/10 ⭐","callback_data":f"epr:{tv_id}:{season}:{episode}:{x}"}] for x in range(1,21)]
+    buttons.append([{"text":"إلغاء","callback_data":f"item:tv:{tv_id}:search:0"}])
+    send_message(chat_id,f"⭐ قيّم الحلقة {episode} من الموسم {season}:",{"inline_keyboard":buttons})
+
+
+def show_episode_seasons(chat_id,tv_id):
+    seasons=tmdb(f"/tv/{tv_id}").get("seasons",[])
+    buttons=[[{"text":f"الموسم {x['season_number']}","callback_data":f"eprseason:{tv_id}:{x['season_number']}"}]
+             for x in seasons if int(x.get("season_number",0))>0][:20]
+    buttons.append([{"text":"رجوع","callback_data":f"item:tv:{tv_id}:search:0"}])
+    send_message(chat_id,"اختر الموسم:",{"inline_keyboard":buttons})
+
+
+def show_episode_list(chat_id,tv_id,season):
+    eps=tmdb(f"/tv/{tv_id}/season/{season}").get("episodes",[])
+    buttons=[[{"text":f"الحلقة {x['episode_number']} · {x.get('name','')}"[:55],
+        "callback_data":f"eprchoose:{tv_id}:{season}:{x['episode_number']}"}] for x in eps[:40]]
+    send_message(chat_id,"اختر الحلقة:",{"inline_keyboard":buttons})
+
+
+def show_community_rankings(chat_id,period):
+    clear_screen(chat_id)
+    interval="-7 days" if period=="week" else "-30 days"
+    with db() as con:
+        rows=con.execute("""SELECT media_type,item_id,AVG(rating) avg_rating,COUNT(*) votes
+            FROM community_votes WHERE created_at>=datetime('now',?)
+            GROUP BY media_type,item_id ORDER BY avg_rating DESC,votes DESC LIMIT 10""",(interval,)).fetchall()
+    if not rows:
+        send_message(chat_id,"ما فيه تقييمات مسجلة لهذه الفترة حتى الآن.")
+        return
+    lines=["🏆 <b>أفضل الأعمال حسب مستخدمي البوت</b>\n"]; buttons=[]
+    for i,r in enumerate(rows,1):
+        d=tmdb(f"/{r['media_type']}/{r['item_id']}")
+        title=get_title(d,r["media_type"]) if d else f"TMDB #{r['item_id']}"
+        lines.append(f"{i}. {esc(title)} — ⭐ {r['avg_rating']:.1f}/10 ({r['votes']} تقييم)")
+        buttons.append([{"text":f"{i}. {title}"[:55],"callback_data":f"item:{r['media_type']}:{r['item_id']}:search:0"}])
+    send_message(chat_id,"\n".join(lines),{"inline_keyboard":buttons})
+
+
+def start_channel_poll(chat_id):
+    if not is_admin(chat_id):
+        send_message(chat_id,"هذه الميزة للأدمن فقط."); return
+    PENDING_ACTION[chat_id]={"type":"channel_poll"}
+    send_message(chat_id,"🗳 أرسل سؤال الاستفتاء في السطر الأول، ثم خيارين أو أكثر، كل خيار في سطر.")
+
+
 # ==================================================
 # CALLBACK HANDLER
 # ==================================================
@@ -6439,13 +6611,20 @@ def handle_callback(callback):
 
     if data.startswith("rate:"):
         _, media_type, item_id, rating = data.split(":")
+        rating_value = int(rating) / 2
         save_user_rating(chat_id, media_type, int(item_id), int(rating))
+        with db() as con:
+            con.execute("""INSERT INTO community_votes(user_id,media_type,item_id,rating,created_at)
+                VALUES(?,?,?,?,CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id,media_type,item_id)
+                DO UPDATE SET rating=excluded.rating,created_at=CURRENT_TIMESTAMP""",
+                (chat_id, media_type, int(item_id), rating_value))
 
         clear_screen(chat_id)
 
         send_message(
             chat_id,
-            f"تم حفظ تقييمك: {'⭐' * int(rating)}",
+            f"تم حفظ تقييمك: {rating_value:g}/10 ⭐",
             {"inline_keyboard": [[
                 {
                     "text": "⬅️ العودة للعمل",
@@ -6529,6 +6708,32 @@ def handle_message(message):
     if text == "/start":
         show_main_menu(chat_id)
         return
+
+    pending = PENDING_ACTION.get(chat_id)
+    if pending and pending.get("type") == "channel_poll":
+        PENDING_ACTION.pop(chat_id, None)
+        lines=[x.strip() for x in text.splitlines() if x.strip()]
+        if not is_admin(chat_id):
+            return
+        if len(lines)<3:
+            send_message(chat_id,"أرسل السؤال ثم خيارين على الأقل.")
+        else:
+            result=telegram("sendPoll",{"chat_id":CHANNEL_ID,"question":lines[0][:300],
+                "options":[x[:100] for x in lines[1:11]],"is_anonymous":True})
+            send_message(chat_id,"تم نشر الاستفتاء." if result.get("ok") else "تعذر النشر؛ تحقق من صلاحيات البوت.")
+        return
+    if text == "🔎 بحث متقدم":
+        show_advanced_search(chat_id); return
+    if text == "🏢 استوديوهات وشبكات":
+        show_studio_prompt(chat_id); return
+    if text == "🏆 الأفضل هذا الأسبوع":
+        show_community_rankings(chat_id,"week"); return
+    if text == "🏆 الأفضل هذا الشهر":
+        show_community_rankings(chat_id,"month"); return
+    if pending and pending.get("type") == "advanced_search":
+        PENDING_ACTION.pop(chat_id,None); advanced_search(chat_id,text.strip()); return
+    if pending and pending.get("type") == "studio_search":
+        PENDING_ACTION.pop(chat_id,None); studio_results(chat_id,text.strip()); return
 
     if handle_extra_message(chat_id, text):
         return
@@ -6616,6 +6821,8 @@ def handle_message(message):
         show_search_results(chat_id, text)
         return
 
+    if DELETE_USER_MESSAGES and message.get("message_id") and message.get("chat",{}).get("type") == "private":
+        telegram("deleteMessage", {"chat_id":chat_id,"message_id":message["message_id"]})
     send_message(
         chat_id,
         "اختر خدمة من القائمة:",
