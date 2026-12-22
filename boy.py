@@ -4965,6 +4965,46 @@ def init_batch1_db():
             )
         """)
 
+        # Durable Telegram update inbox: survives process/service restarts.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS update_inbox (
+                update_id INTEGER PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                available_at REAL NOT NULL DEFAULT 0,
+                lease_until REAL NOT NULL DEFAULT 0,
+                received_at REAL NOT NULL,
+                processed_at REAL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_update_inbox_ready ON update_inbox(status, available_at, lease_until, update_id)")
+
+        # Persistent sliding-window rate limiting shared by all Gunicorn workers.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_events (
+                user_id INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_rate_limit_user_time ON rate_limit_events(user_id, created_at)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_notices (
+                user_id INTEGER PRIMARY KEY,
+                last_notice REAL NOT NULL
+            )
+        """)
+
+        # Cross-process per-chat lease prevents concurrent updates for one chat.
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS update_chat_leases (
+                chat_id INTEGER PRIMARY KEY,
+                owner TEXT NOT NULL,
+                lease_until REAL NOT NULL
+            )
+        """)
+
 
 init_batch1_db()
 
@@ -4974,146 +5014,207 @@ QUICKADD_CANDIDATES = {}
 # FAST WEBHOOK (REPLY IMMEDIATELY, PROCESS IN BACKGROUND)
 # ==================================================
 
-ASYNC_UPDATES = os.getenv("ASYNC_UPDATES", "1") != "0"
-UPDATE_WORKERS = 8
-UPDATE_MAX_PENDING = 64
-UPDATE_POOL = ThreadPoolExecutor(max_workers=UPDATE_WORKERS)
-# Bounds running + queued work so bursts cannot grow the executor queue forever.
-UPDATE_SLOTS = threading.BoundedSemaphore(UPDATE_WORKERS + UPDATE_MAX_PENDING)
-RECENT_UPDATE_IDS = deque(maxlen=1000)
-RECENT_UPDATE_SET = set()
-SEEN_GUARD = threading.Lock()
+# Durable update processing. Webhook requests are committed to SQLite before
+# Telegram receives HTTP 200. Worker threads in every Gunicorn process compete
+# for jobs using BEGIN IMMEDIATE + leases, so only one process owns a chat at a time.
+UPDATE_WORKERS = max(1, min(int(os.getenv("UPDATE_WORKERS", "4")), 8))
+UPDATE_LEASE_SECONDS = 600
+UPDATE_POLL_SECONDS = 0.35
+UPDATE_MAX_PENDING = max(100, min(int(os.getenv("UPDATE_MAX_PENDING", "5000")), 20000))
 CHAT_LOCKS = {}
 CHAT_LOCKS_GUARD = threading.Lock()
-
-
-def already_seen(update):
-    update_id = update.get("update_id")
-
-    if update_id is None:
-        return False
-
-    with SEEN_GUARD:
-        if update_id in RECENT_UPDATE_SET:
-            return True
-
-        if len(RECENT_UPDATE_IDS) == RECENT_UPDATE_IDS.maxlen:
-            RECENT_UPDATE_SET.discard(RECENT_UPDATE_IDS[0])
-
-        RECENT_UPDATE_IDS.append(update_id)
-        RECENT_UPDATE_SET.add(update_id)
-
-    return False
+RATE_LIMIT_MAX = 5
+RATE_LIMIT_WINDOW = 10
+RATE_LIMIT_NOTICE = "⏳ كثرت الطلبات، انتظر ثواني وكمّل."
 
 
 def update_chat_id(update):
     if "callback_query" in update:
         message = update["callback_query"].get("message") or {}
         return (message.get("chat") or {}).get("id")
-
     if "message" in update:
         return (update["message"].get("chat") or {}).get("id")
-
     return None
-
-
-def chat_lock(chat_id):
-    key = chat_id if chat_id is not None else 0
-
-    with CHAT_LOCKS_GUARD:
-        return CHAT_LOCKS.setdefault(key, threading.Lock())
-
-
-# ==================================================
-# RATE LIMIT (5 PRESSES EVERY 10 SECONDS PER USER)
-# ==================================================
-
-RATE_LIMIT_MAX = 5
-RATE_LIMIT_WINDOW = 10
-RATE_PRUNE_SIZE = 2000
-RATE_BUCKETS = {}
-RATE_NOTIFIED = {}
-RATE_GUARD = threading.Lock()
-RATE_LIMIT_NOTICE = "⏳ كثرت الضغطات، انتظر ثواني وكمّل."
 
 
 def update_user_id(update):
     for key in ("callback_query", "message"):
         part = update.get(key)
-
         if part:
             source = part.get("from") or {}
-
             if source.get("id"):
                 return source["id"]
-
     return update_chat_id(update)
 
 
-def rate_limit_check(user_id):
-    """يرجع (مسموح؟، نرسل تنبيه؟). الضغطات المرفوضة لا تُحسب."""
+def chat_lock(chat_id):
+    # Local lock is an additional guard; the database lease is cross-process.
+    key = chat_id if chat_id is not None else 0
+    with CHAT_LOCKS_GUARD:
+        return CHAT_LOCKS.setdefault(key, threading.Lock())
+
+
+def enqueue_update(update):
+    """Atomically persist/dedupe an update. Returns 'queued', 'duplicate', or 'full'."""
+    update_id = update.get("update_id")
+    chat_id = update_chat_id(update)
+    if type(update_id) is not int or update_id < 0 or type(chat_id) is not int:
+        return "invalid"
+    payload = json.dumps(update, ensure_ascii=False, separators=(",", ":"))
     now = time.time()
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        pending = con.execute(
+            "SELECT COUNT(*) FROM update_inbox WHERE status IN ('pending','processing')"
+        ).fetchone()[0]
+        if pending >= UPDATE_MAX_PENDING:
+            con.rollback()
+            return "full"
+        cur = con.execute("""
+            INSERT OR IGNORE INTO update_inbox
+            (update_id, chat_id, payload, status, received_at, available_at)
+            VALUES (?, ?, ?, 'pending', ?, ?)
+        """, (update_id, chat_id, payload, now, now))
+        if cur.rowcount == 0:
+            con.commit()
+            return "duplicate"
+        con.commit()
+    return "queued"
 
-    with RATE_GUARD:
-        if len(RATE_BUCKETS) > RATE_PRUNE_SIZE:
-            for key in [
-                k for k, q in RATE_BUCKETS.items()
-                if not q or now - q[-1] >= RATE_LIMIT_WINDOW
-            ]:
-                RATE_BUCKETS.pop(key, None)
-                RATE_NOTIFIED.pop(key, None)
 
-        bucket = RATE_BUCKETS.setdefault(user_id, deque())
-
-        while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW:
-            bucket.popleft()
-
-        if len(bucket) < RATE_LIMIT_MAX:
-            bucket.append(now)
+def rate_limit_check(user_id, limit=None):
+    """Persistent atomic sliding-window limiter shared by all service processes."""
+    now = time.time()
+    cutoff = now - RATE_LIMIT_WINDOW
+    limit = RATE_LIMIT_MAX if limit is None else limit
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM rate_limit_events WHERE created_at < ?", (cutoff - 60,))
+        count = con.execute(
+            "SELECT COUNT(*) FROM rate_limit_events WHERE user_id=? AND created_at>=?",
+            (user_id, cutoff)
+        ).fetchone()[0]
+        if count < limit:
+            con.execute("INSERT INTO rate_limit_events(user_id, created_at) VALUES (?, ?)", (user_id, now))
+            con.commit()
             return True, False
-
-        notify = now - RATE_NOTIFIED.get(user_id, 0) >= RATE_LIMIT_WINDOW
-
+        row = con.execute("SELECT last_notice FROM rate_limit_notices WHERE user_id=?", (user_id,)).fetchone()
+        notify = not row or now - float(row[0]) >= RATE_LIMIT_WINDOW
         if notify:
-            RATE_NOTIFIED[user_id] = now
-
+            con.execute("""
+                INSERT INTO rate_limit_notices(user_id, last_notice) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET last_notice=excluded.last_notice
+            """, (user_id, now))
+        con.commit()
         return False, notify
 
 
 def allow_update(update):
-    """يمنع الإفراط في الضغط. الأدمن مستثنى."""
     user_id = update_user_id(update)
-
-    if user_id is None or user_id in ADMIN_IDS:
-        return True
-
-    allowed, notify = rate_limit_check(user_id)
-
+    if user_id is None:
+        return False
+    # Admins receive a higher ceiling, not an unlimited bypass.
+    limit = 30 if user_id in ADMIN_IDS else RATE_LIMIT_MAX
+    allowed, notify = rate_limit_check(user_id, limit=limit)
     if allowed:
         return True
-
     try:
         if "callback_query" in update:
             telegram("answerCallbackQuery", {
                 "callback_query_id": update["callback_query"].get("id"),
-                "text": RATE_LIMIT_NOTICE,
-                "show_alert": False
+                "text": RATE_LIMIT_NOTICE, "show_alert": False
             })
         elif notify:
             telegram("sendMessage", {
                 "chat_id": update_chat_id(update) or user_id,
                 "text": RATE_LIMIT_NOTICE
             })
-    except Exception as e:
-        print("rate limit notice error:", e)
-
+    except Exception:
+        print("Rate-limit notice failed.")
     return False
 
 
-def process_update(update):
-    if not allow_update(update):
-        return
+def claim_next_update(owner):
+    now = time.time()
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        # Requeue expired work leases after a crashed worker.
+        con.execute("""
+            UPDATE update_inbox SET status='pending', lease_until=0, available_at=?
+            WHERE status='processing' AND lease_until < ?
+        """, (now, now))
+        row = con.execute("""
+            SELECT q.update_id, q.chat_id, q.payload
+            FROM update_inbox q
+            WHERE q.status='pending' AND q.available_at<=?
+              AND NOT EXISTS (
+                SELECT 1 FROM update_chat_leases l
+                WHERE l.chat_id=q.chat_id AND l.lease_until>?
+              )
+            ORDER BY q.update_id LIMIT 1
+        """, (now, now)).fetchone()
+        if not row:
+            con.commit()
+            return None
+        lease_until = now + UPDATE_LEASE_SECONDS
+        con.execute("""
+            INSERT INTO update_chat_leases(chat_id, owner, lease_until) VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET owner=excluded.owner, lease_until=excluded.lease_until
+        """, (row["chat_id"], owner, lease_until))
+        con.execute("""
+            UPDATE update_inbox SET status='processing', attempts=attempts+1, lease_until=?
+            WHERE update_id=? AND status='pending'
+        """, (lease_until, row["update_id"]))
+        con.commit()
+        return dict(row)
 
+
+def finish_update(update_id, chat_id, owner, success):
+    now = time.time()
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if success:
+            con.execute("UPDATE update_inbox SET status='done', processed_at=?, lease_until=0 WHERE update_id=?", (now, update_id))
+        else:
+            con.execute("""
+                UPDATE update_inbox SET status='pending', available_at=?, lease_until=0
+                WHERE update_id=?
+            """, (now + 5, update_id))
+        con.execute("DELETE FROM update_chat_leases WHERE chat_id=? AND owner=?", (chat_id, owner))
+        # Keep a bounded dedupe history; processed IDs remain durable for 30 days.
+        con.execute("DELETE FROM update_inbox WHERE status='done' AND processed_at < ?", (now - 30 * 86400,))
+        con.commit()
+
+
+def update_worker_loop():
+    owner = f"{os.getpid()}:{threading.get_ident()}"
+    while True:
+        try:
+            job = claim_next_update(owner)
+            if not job:
+                time.sleep(UPDATE_POLL_SECONDS)
+                continue
+            success = False
+            try:
+                payload = json.loads(job["payload"])
+                process_update(payload)
+                success = True
+            except Exception as exc:
+                print("Durable update worker failed:", type(exc).__name__)
+            finally:
+                finish_update(job["update_id"], job["chat_id"], owner, success)
+        except Exception as exc:
+            print("Update queue error:", type(exc).__name__)
+            time.sleep(1)
+
+
+def start_update_workers():
+    # Multiple processes may start workers; SQLite leases coordinate them.
+    for _ in range(UPDATE_WORKERS):
+        threading.Thread(target=update_worker_loop, daemon=True).start()
+
+
+def process_update(update):
     with chat_lock(update_chat_id(update)):
         user_id = track_user(update)
 
@@ -6378,68 +6479,54 @@ def home():
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    # Fail closed: never accept webhook traffic without a configured secret.
     if not WEBHOOK_SECRET:
         return jsonify({"ok": False, "error": "webhook_not_configured"}), 503
 
-    received = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token", ""
-    )
+    received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not hmac.compare_digest(received.encode("utf-8"), WEBHOOK_SECRET.encode("utf-8")):
         return jsonify({"ok": False}), 403
-
     if not request.is_json:
         return jsonify({"ok": False, "error": "json_required"}), 415
 
     update = request.get_json(silent=True)
     if not isinstance(update, dict):
         return jsonify({"ok": False, "error": "invalid_update"}), 400
-
     update_id = update.get("update_id")
     if type(update_id) is not int or update_id < 0:
         return jsonify({"ok": False, "error": "invalid_update_id"}), 400
 
-    # This bot's interactive state is private-chat scoped. Ignore group/channel
-    # updates rather than allowing shared chat_id state to cross users.
     message = update.get("message")
     callback = update.get("callback_query")
     if isinstance(message, dict):
         chat = message.get("chat") or {}
-        if chat.get("type") != "private" or message.get("from", {}).get("id") != chat.get("id"):
+        sender = message.get("from") or {}
+        if chat.get("type") != "private" or sender.get("id") != chat.get("id"):
             return jsonify({"ok": True})
     elif isinstance(callback, dict):
         callback_message = callback.get("message") or {}
         chat = callback_message.get("chat") or {}
-        if chat.get("type") != "private" or (callback.get("from") or {}).get("id") != chat.get("id"):
+        sender = callback.get("from") or {}
+        if chat.get("type") != "private" or sender.get("id") != chat.get("id"):
             return jsonify({"ok": True})
     else:
         return jsonify({"ok": True})
 
-    if ASYNC_UPDATES:
-        # Reserve capacity first; do not mark updates as seen if we cannot accept them.
-        if not UPDATE_SLOTS.acquire(blocking=False):
-            return jsonify({"ok": False, "error": "busy"}), 503
+    # Apply the persistent limiter before queue insertion so abusive traffic
+    # cannot fill the durable inbox with work that will later be discarded.
+    if not allow_update(update):
+        return jsonify({"ok": True})
 
-        if already_seen(update):
-            UPDATE_SLOTS.release()
-            return jsonify({"ok": True})
+    try:
+        result = enqueue_update(update)
+    except sqlite3.Error:
+        print("Webhook queue database error.")
+        return jsonify({"ok": False, "error": "queue_unavailable"}), 503
 
-        def process_and_release(payload):
-            try:
-                process_update(payload)
-            finally:
-                UPDATE_SLOTS.release()
-
-        try:
-            UPDATE_POOL.submit(process_and_release, update)
-        except Exception:
-            UPDATE_SLOTS.release()
-            raise
-    else:
-        if already_seen(update):
-            return jsonify({"ok": True})
-        process_update(update)
-
+    if result == "full":
+        return jsonify({"ok": False, "error": "busy"}), 503
+    if result == "invalid":
+        return jsonify({"ok": False, "error": "invalid_update"}), 400
+    # A duplicate is already persisted or completed; acknowledge safely.
     return jsonify({"ok": True})
 
 
@@ -6475,4 +6562,5 @@ def setup_webhook():
 
 
 restore_from_pinned_backup()
+start_update_workers()
 setup_webhook()
