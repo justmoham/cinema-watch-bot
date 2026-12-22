@@ -28,6 +28,7 @@ TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p/w500"
 DB_PATH = os.getenv("DB_PATH", "cinema_watch.db")
+PUBLISH_CHANNEL_ID = os.getenv("PUBLISH_CHANNEL_ID", "@cinemawatchksa")
 
 ACTIVE_MESSAGES = {}
 SEARCH_MODE = {}
@@ -1568,6 +1569,18 @@ def init_extra_db():
         """)
 
         con.execute("""
+            CREATE TABLE IF NOT EXISTS published_work_posts (
+                media_type TEXT NOT NULL,
+                item_id INTEGER NOT NULL,
+                channel_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'publishing',
+                message_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(media_type, item_id, channel_id)
+            )
+        """)
+
+        con.execute("""
             CREATE TABLE IF NOT EXISTS series_progress (
                 user_id INTEGER,
                 tv_id INTEGER,
@@ -1808,6 +1821,143 @@ def tmdb_title_check(kind, title, year):
     return get_title(results[0], kind)
 
 
+def publish_work_to_channel(kind, title, year=""):
+    """Publish a newly added watch link as a TMDB-backed poster post."""
+    channel_id = (PUBLISH_CHANNEL_ID or "").strip()
+    if not channel_id:
+        return "disabled"
+
+    params = {"query": title, "include_adult": "false", "page": 1}
+    if year:
+        params["year" if kind == "movie" else "first_air_date_year"] = year
+
+    search = tmdb(f"/search/{kind}", params)
+    results = search.get("results", [])
+    if not results:
+        return "not_found"
+
+    wanted = norm_title(title)
+    selected = None
+    for item in results:
+        candidate_title = get_title(item, kind)
+        candidate_year = get_year(item, kind)
+        if norm_title(candidate_title) == wanted and (not year or candidate_year == str(year)):
+            selected = item
+            break
+    if selected is None:
+        # Avoid publishing a possibly incorrect match.
+        return "not_found"
+
+    item_id = int(selected["id"])
+    with db() as con:
+        try:
+            con.execute("""
+                INSERT INTO published_work_posts(media_type, item_id, channel_id, status)
+                VALUES (?, ?, ?, 'publishing')
+            """, (kind, item_id, channel_id))
+        except sqlite3.IntegrityError:
+            return "already_published"
+
+    try:
+        details = tmdb(
+            f"/{kind}/{item_id}",
+            {"append_to_response": "external_ids,credits"}
+        )
+        if not details or not details.get("id"):
+            with db() as con:
+                con.execute("DELETE FROM published_work_posts WHERE media_type=? AND item_id=? AND channel_id=? AND status='publishing'", (kind, item_id, channel_id))
+            return "tmdb_error"
+
+        localized = tmdb(f"/{kind}/{item_id}", language="ar-SA")
+        title_en = get_title(details, kind)
+        title_ar = get_title(localized, kind) if localized else ""
+        if not title_ar or title_ar == title_en:
+            title_ar = arabic_title(title_en)
+        if not title_ar or title_ar == "غير متوفر":
+            title_ar = title_en
+
+        release_year = get_year(details, kind)
+        genres = ", ".join(g.get("name", "") for g in details.get("genres", []) if g.get("name")) or "غير متوفر"
+        credits = details.get("credits", {})
+        cast = ", ".join(x.get("name", "") for x in credits.get("cast", [])[:5] if x.get("name")) or "غير متوفر"
+
+        director = "غير متوفر"
+        if kind == "movie":
+            director = next((x.get("name") for x in credits.get("crew", []) if x.get("job") == "Director" and x.get("name")), "غير متوفر")
+        else:
+            creators = details.get("created_by", [])
+            director = ", ".join(x.get("name", "") for x in creators[:3] if x.get("name")) or "غير متوفر"
+
+        if kind == "movie":
+            runtime = details.get("runtime")
+            duration = f"{runtime} دقيقة" if runtime else "غير متوفر"
+        else:
+            seasons = details.get("number_of_seasons")
+            episodes = details.get("number_of_episodes")
+            duration = f"{seasons or '?'} مواسم · {episodes or '?'} حلقة"
+
+        tmdb_rating = float(details.get("vote_average") or 0)
+        votes = int(details.get("vote_count") or 0)
+        imdb_id = (details.get("external_ids") or {}).get("imdb_id")
+        imdb_rating = get_imdb_rating(imdb_id)
+        overview = (details.get("overview") or "لا توجد قصة متاحة.").strip()
+        poster = get_poster(kind, item_id, details.get("poster_path"))
+        if not poster:
+            with db() as con:
+                con.execute("DELETE FROM published_work_posts WHERE media_type=? AND item_id=? AND channel_id=? AND status='publishing'", (kind, item_id, channel_id))
+            return "no_poster"
+
+        caption_head = (
+            f"🎬 <b>{esc(title_ar)}</b>\n\n"
+            f"🎬 <b>{esc(title_en)}</b>\n\n"
+            f"📅 السنة: {esc(release_year)}\n"
+            f"🎭 النوع: {media_label(kind)}\n"
+            f"🎞 التصنيف: {esc(genres)}\n"
+            f"⏱ المدة: {esc(duration)}\n"
+            f"🎬 المخرج: {esc(director)}\n"
+            f"👥 الممثلون: {esc(cast)}\n\n"
+            f"⭐ TMDB: {tmdb_rating:.1f}/10\n"
+            f"⭐ IMDb: {esc(imdb_rating)}\n"
+            f"👥 المصوتون: {votes:,}\n\n"
+            f"📝 <b>القصة:</b>\n"
+        )
+        footer = "\n\nللمشاهدة ~ @CinemaWatchksa_bot"
+        # Telegram photo captions are limited to 1024 characters.
+        available = max(0, 1024 - len(caption_head) - len(footer))
+        story = overview[:available]
+        if len(overview) > available and available > 1:
+            story = story[:-1] + "…"
+        caption = caption_head + esc(story) + footer
+        markup = {"inline_keyboard": [[{
+            "text": "🍿 للمشاهدة عبر البوت",
+            "url": "https://t.me/CinemaWatchksa_bot"
+        }]]}
+        result = telegram("sendPhoto", {
+            "chat_id": channel_id,
+            "photo": poster,
+            "caption": caption,
+            "parse_mode": "HTML",
+            "reply_markup": markup
+        })
+        if not result.get("ok"):
+            with db() as con:
+                con.execute("DELETE FROM published_work_posts WHERE media_type=? AND item_id=? AND channel_id=? AND status='publishing'", (kind, item_id, channel_id))
+            return "send_failed"
+
+        message_id = (result.get("result") or {}).get("message_id")
+        with db() as con:
+            con.execute("""
+                UPDATE published_work_posts SET status='published', message_id=?
+                WHERE media_type=? AND item_id=? AND channel_id=?
+            """, (message_id, kind, item_id, channel_id))
+        return "published"
+    except Exception as exc:
+        report_error("channel_publish", exc)
+        with db() as con:
+            con.execute("DELETE FROM published_work_posts WHERE media_type=? AND item_id=? AND channel_id=? AND status='publishing'", (kind, item_id, channel_id))
+        return "publish_error"
+
+
 def process_admin_links(chat_id, text):
     entries, errors = parse_admin_lines(text)
 
@@ -1849,6 +1999,7 @@ def process_admin_links(chat_id, text):
             continue
 
         match = tmdb_title_check(kind, title, year)
+        publish_status = publish_work_to_channel(kind, title, year)
 
         if match is None:
             lines.append(
@@ -1863,6 +2014,13 @@ def process_admin_links(chat_id, text):
             )
         else:
             lines.append(f"✅ {esc(label)} — أضيف وتطابق مع TMDB")
+
+        if publish_status == "published":
+            lines.append("📣 تم نشر بطاقة العمل في القناة")
+        elif publish_status == "already_published":
+            lines.append("⏭ سبق نشر هذا العمل في القناة")
+        elif publish_status not in ("disabled",):
+            lines.append("⚠️ لم يتم نشر البطاقة تلقائيًا؛ تحقق من تطابق العمل وصلاحية البوت في القناة")
 
     if len(entries) > 25:
         lines.append("\n⚠️ تمت معالجة أول 25 سطر فقط، أرسل الباقي في رسالة ثانية.")
@@ -5677,12 +5835,21 @@ def finish_quick_add(chat_id, pending, text):
     result = insert_custom_link(
         pending["kind"], pending["title"], pending["year"], url
     )
+    publish_status = (
+        publish_work_to_channel(pending["kind"], pending["title"], pending["year"])
+        if result == "added" else "already_published"
+    )
 
     schedule_backup(20)
     clear_screen(chat_id)
 
     label = pending["title"] + (f" ({pending['year']})" if pending["year"] else "")
     status = "✅ أضيف الرابط" if result == "added" else "⏭ موجود مسبقًا، ما تغيّر"
+
+    if result == "added" and publish_status == "published":
+        status += "\n📣 ونُشرت بطاقة العمل في القناة"
+    elif result == "added" and publish_status not in ("disabled",):
+        status += "\n⚠️ تعذّر نشر البطاقة تلقائيًا؛ تحقق من صلاحية البوت وتطابق العمل"
 
     send_message(
         chat_id,
