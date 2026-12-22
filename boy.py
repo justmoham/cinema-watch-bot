@@ -1682,6 +1682,8 @@ ADMIN_HELP = (
     "Severance | https://t.me/xxxx\n\n"
     "فيلم (مع السنة بين قوسين):\n"
     "The Black Hole (2008) | https://t.me/xxxx\n\n"
+    "بدل الرابط تقدر تكتب يوزر القناة مباشرة:\n"
+    "Severance | @channel_name\n\n"
     "اكتب اسم العمل بالإنجليزي كما يظهر في TMDB.\n"
     "تقدر ترسل عدة أسطر في رسالة واحدة."
 )
@@ -1705,11 +1707,41 @@ def show_admin_menu(chat_id):
             [{"text": "📊 إحصائيات البوت", "callback_data": "admin:stats"}],
             [{"text": "📢 إرسال إعلان", "callback_data": "admin:bc"}],
             [{"text": "💾 نسخة احتياطية الآن", "callback_data": "admin:backup"}],
+            [{"text": "📥 الرسائل والاقتراحات", "callback_data": "admin:fb"}],
+            [{"text": "🕒 الإعلانات المجدولة", "callback_data": "admin:schl"}],
+            [{"text": "🧾 سجل الأخطاء", "callback_data": "admin:errors"}],
+            [{"text": "🧹 تنظيف البيانات القديمة", "callback_data": "admin:cleanup"}],
             [{"text": "➕ إضافة روابط مشاهدة", "callback_data": "admin:add"}],
             [{"text": "📋 الروابط المضافة", "callback_data": "admin:list"}],
             [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
         ]}
     )
+
+
+def normalize_telegram_link(value):
+    """يقبل @username أو t.me/xxx أو https://t.me/xxx ويرجع رابط https كامل (أو None)."""
+    value = str(value or "").strip().strip("<>").strip()
+
+    if not value or " " in value or "\n" in value:
+        return None
+
+    if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{4,31}", value):
+        return "https://t.me/" + value[1:]
+
+    for prefix in ("t.me/", "telegram.me/"):
+        if value.lower().startswith(prefix):
+            value = "https://" + value
+
+    match = re.fullmatch(
+        r"https://(t|telegram)\.me/([A-Za-z0-9_+\-]{3,64}(?:/[0-9]+)?)",
+        value,
+        re.IGNORECASE
+    )
+
+    if match:
+        return f"https://{match.group(1).lower()}.me/{match.group(2)}"
+
+    return None
 
 
 def parse_admin_lines(text):
@@ -1734,23 +1766,12 @@ def parse_admin_lines(text):
             errors.append(f"اسم العمل فاضي: {line[:40]}")
             continue
 
-        # قبول رابط تيليجرام أو اسم المستخدم بصيغة @username أو username
-        if url.startswith("@"):
-            username = url[1:]
-            if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-                errors.append(f"يوزر تيليجرام غير صالح: {line[:40]}")
-                continue
-            url = f"https://t.me/{username}"
+        url = normalize_telegram_link(url)
 
-        elif not url.startswith("https://t.me/"):
-            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", url):
-                url = f"https://t.me/{url}"
-            else:
-                errors.append(f"الرابط أو يوزر تيليجرام غير صالح: {line[:40]}")
-                continue
-
-        if " " in url or url.count("http") != 1:
-            errors.append(f"الرابط غير صالح: {line[:40]}")
+        if not url:
+            errors.append(
+                f"الرابط لازم يكون @username أو https://t.me/... : {line[:40]}"
+            )
             continue
 
         kind = "tv"
@@ -3418,6 +3439,8 @@ def telegram_raw(method, data):
 
 def report_error(source, message):
     """يرسل تنبيه خطأ للأدمن (مرة كل 15 دقيقة لنفس المصدر)."""
+    log_error_row(source, message)
+
     try:
         if not ADMIN_IDS:
             return
@@ -3619,10 +3642,22 @@ def show_admin_stats(chat_id):
         f"\n🔗 روابط أضفتها من اللوحة: {custom_total}"
     )
 
+    QUICKADD_CANDIDATES[chat_id] = [
+        (row["media_type"], row["title"], row["year"]) for row in missing[:6]
+    ]
+
+    quick_rows = [
+        [{
+            "text": f"➕ رابط: {row['title'][:28]}",
+            "callback_data": f"admin:q:{index}"
+        }]
+        for index, row in enumerate(missing[:6])
+    ]
+
     send_message(
         chat_id,
         "\n".join(lines)[:3900],
-        {"inline_keyboard": [
+        {"inline_keyboard": quick_rows + [
             [{"text": "🔄 تحديث", "callback_data": "admin:stats"}],
             [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
         ]}
@@ -3687,59 +3722,6 @@ def run_broadcast(admin_id, text):
         )
     })
 
-
-def handle_admin_more(chat_id, action, parts):
-    if handle_backup_actions(chat_id, action):
-        return True
-
-    if action == "stats":
-        show_admin_stats(chat_id)
-        return True
-
-    if action == "bc":
-        PENDING_ACTION[chat_id] = {"type": "admin_broadcast"}
-        SEARCH_MODE[chat_id] = False
-        clear_screen(chat_id)
-
-        send_message(
-            chat_id,
-            "📢 <b>إرسال إعلان</b>\n\n"
-            "اكتب نص الإعلان برسالة وحدة، وبعدها أعرض لك معاينة قبل الإرسال.\n"
-            f"عدد المستلمين الحالي: {count_recipients()}",
-            {"inline_keyboard": [[
-                {"text": "❌ إلغاء", "callback_data": "admin:menu"}
-            ]]}
-        )
-        return True
-
-    if action == "bcsend":
-        text = BROADCAST_DRAFT.pop(chat_id, None)
-
-        if not text:
-            send_message(chat_id, "ما فيه إعلان جاهز للإرسال.")
-            return True
-
-        total = count_recipients()
-
-        threading.Thread(
-            target=run_broadcast,
-            args=(chat_id, text),
-            daemon=True
-        ).start()
-
-        clear_screen(chat_id)
-
-        send_message(
-            chat_id,
-            f"⏳ بدأ إرسال الإعلان إلى {total} مستخدم.\n"
-            "راح يوصلك تقرير لما ينتهي.",
-            {"inline_keyboard": [[
-                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
-            ]]}
-        )
-        return True
-
-    return False
 
 # ==================================================
 # REMINDERS DELIVERY
@@ -4591,49 +4573,6 @@ def handle_more_callback(chat_id, data):
     return False
 
 
-def handle_more_message(chat_id, text):
-    if text.startswith("/start "):
-        payload = text.split(" ", 1)[1].strip()
-
-        show_main_menu(chat_id)
-
-        if re.fullmatch(r"[mt]\d{1,9}", payload):
-            media_type = "movie" if payload[0] == "m" else "tv"
-            show_details(chat_id, media_type, int(payload[1:]), "search", 0)
-
-        return True
-
-    pending = PENDING_ACTION.get(chat_id)
-
-    if pending and pending.get("type") == "admin_broadcast":
-        if (
-            text in menu_button_texts()
-            or text.startswith("/")
-            or not is_admin(chat_id)
-        ):
-            PENDING_ACTION.pop(chat_id, None)
-            return False
-
-        PENDING_ACTION.pop(chat_id, None)
-        BROADCAST_DRAFT[chat_id] = text[:3500]
-
-        clear_screen(chat_id)
-
-        send_message(
-            chat_id,
-            "📢 <b>معاينة الإعلان:</b>\n\n"
-            f"{esc(text[:3500])}\n\n"
-            f"سيُرسل إلى {count_recipients()} مستخدم.",
-            {"inline_keyboard": [
-                [{"text": "✅ إرسال للجميع", "callback_data": "admin:bcsend"}],
-                [{"text": "❌ إلغاء", "callback_data": "admin:menu"}]
-            ]}
-        )
-        return True
-
-    return False
-
-
 # ==================================================
 # AUTOMATIC BACKUP + RESTORE (v5)
 # ==================================================
@@ -4655,7 +4594,7 @@ def backup_chat_id():
 def database_is_empty():
     tables = [
         "custom_links", "bot_users", "watchlist",
-        "user_ratings", "series_progress", "reminders"
+        "user_ratings", "series_progress", "reminders", "feedback"
     ]
 
     try:
@@ -4874,6 +4813,7 @@ def restore_from_file_id(file_id):
         init_db()
         init_extra_db()
         init_more_db()
+        init_batch1_db()
         return True
     except Exception as e:
         print("restore error:", e)
@@ -4977,6 +4917,1089 @@ def handle_backup_actions(chat_id, action):
         return True
 
     return False
+
+
+# ==================================================
+# BATCH 1: FAST WEBHOOK, FEEDBACK INBOX, ERROR LOG,
+# SCHEDULED + SEGMENTED BROADCASTS, QUICK LINKS, CLEANUP (v6)
+# ==================================================
+
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+
+def init_batch1_db():
+    with db() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                text TEXT,
+                created TEXT,
+                status TEXT DEFAULT 'new',
+                reply TEXT DEFAULT ''
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS error_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT,
+                message TEXT,
+                created TEXT
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS scheduled_broadcasts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER,
+                text TEXT,
+                segment TEXT,
+                run_at TEXT,
+                status TEXT DEFAULT 'pending'
+            )
+        """)
+
+
+init_batch1_db()
+
+QUICKADD_CANDIDATES = {}
+
+# ==================================================
+# FAST WEBHOOK (REPLY IMMEDIATELY, PROCESS IN BACKGROUND)
+# ==================================================
+
+ASYNC_UPDATES = os.getenv("ASYNC_UPDATES", "1") != "0"
+UPDATE_POOL = ThreadPoolExecutor(max_workers=8)
+RECENT_UPDATE_IDS = deque(maxlen=1000)
+RECENT_UPDATE_SET = set()
+SEEN_GUARD = threading.Lock()
+CHAT_LOCKS = {}
+CHAT_LOCKS_GUARD = threading.Lock()
+
+
+def already_seen(update):
+    update_id = update.get("update_id")
+
+    if update_id is None:
+        return False
+
+    with SEEN_GUARD:
+        if update_id in RECENT_UPDATE_SET:
+            return True
+
+        if len(RECENT_UPDATE_IDS) == RECENT_UPDATE_IDS.maxlen:
+            RECENT_UPDATE_SET.discard(RECENT_UPDATE_IDS[0])
+
+        RECENT_UPDATE_IDS.append(update_id)
+        RECENT_UPDATE_SET.add(update_id)
+
+    return False
+
+
+def update_chat_id(update):
+    if "callback_query" in update:
+        message = update["callback_query"].get("message") or {}
+        return (message.get("chat") or {}).get("id")
+
+    if "message" in update:
+        return (update["message"].get("chat") or {}).get("id")
+
+    return None
+
+
+def chat_lock(chat_id):
+    key = chat_id if chat_id is not None else 0
+
+    with CHAT_LOCKS_GUARD:
+        return CHAT_LOCKS.setdefault(key, threading.Lock())
+
+
+# ==================================================
+# RATE LIMIT (5 PRESSES EVERY 10 SECONDS PER USER)
+# ==================================================
+
+RATE_LIMIT_MAX = 5
+RATE_LIMIT_WINDOW = 10
+RATE_PRUNE_SIZE = 2000
+RATE_BUCKETS = {}
+RATE_NOTIFIED = {}
+RATE_GUARD = threading.Lock()
+RATE_LIMIT_NOTICE = "⏳ كثرت الضغطات، انتظر ثواني وكمّل."
+
+
+def update_user_id(update):
+    for key in ("callback_query", "message"):
+        part = update.get(key)
+
+        if part:
+            source = part.get("from") or {}
+
+            if source.get("id"):
+                return source["id"]
+
+    return update_chat_id(update)
+
+
+def rate_limit_check(user_id):
+    """يرجع (مسموح؟، نرسل تنبيه؟). الضغطات المرفوضة لا تُحسب."""
+    now = time.time()
+
+    with RATE_GUARD:
+        if len(RATE_BUCKETS) > RATE_PRUNE_SIZE:
+            for key in [
+                k for k, q in RATE_BUCKETS.items()
+                if not q or now - q[-1] >= RATE_LIMIT_WINDOW
+            ]:
+                RATE_BUCKETS.pop(key, None)
+                RATE_NOTIFIED.pop(key, None)
+
+        bucket = RATE_BUCKETS.setdefault(user_id, deque())
+
+        while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW:
+            bucket.popleft()
+
+        if len(bucket) < RATE_LIMIT_MAX:
+            bucket.append(now)
+            return True, False
+
+        notify = now - RATE_NOTIFIED.get(user_id, 0) >= RATE_LIMIT_WINDOW
+
+        if notify:
+            RATE_NOTIFIED[user_id] = now
+
+        return False, notify
+
+
+def allow_update(update):
+    """يمنع الإفراط في الضغط. الأدمن مستثنى."""
+    user_id = update_user_id(update)
+
+    if user_id is None or user_id in ADMIN_IDS:
+        return True
+
+    allowed, notify = rate_limit_check(user_id)
+
+    if allowed:
+        return True
+
+    try:
+        if "callback_query" in update:
+            telegram("answerCallbackQuery", {
+                "callback_query_id": update["callback_query"].get("id"),
+                "text": RATE_LIMIT_NOTICE,
+                "show_alert": False
+            })
+        elif notify:
+            telegram("sendMessage", {
+                "chat_id": update_chat_id(update) or user_id,
+                "text": RATE_LIMIT_NOTICE
+            })
+    except Exception as e:
+        print("rate limit notice error:", e)
+
+    return False
+
+
+def process_update(update):
+    if not allow_update(update):
+        return
+
+    with chat_lock(update_chat_id(update)):
+        user_id = track_user(update)
+
+        try:
+            if user_id:
+                try:
+                    deliver_due_reminders(user_id)
+                except Exception as reminder_error:
+                    print("Reminder error:", reminder_error)
+
+            try:
+                run_due_broadcasts()
+            except Exception as schedule_error:
+                print("Schedule error:", schedule_error)
+
+            if "callback_query" in update:
+                handle_callback(update["callback_query"])
+
+            elif "message" in update:
+                if update["message"].get("document"):
+                    handle_document(update["message"])
+                else:
+                    handle_message(update["message"])
+
+        except Exception as e:
+            print("Update error:", e)
+            report_error("Update", f"{e}\n{traceback.format_exc()[-500:]}")
+
+# ==================================================
+# ERROR LOG
+# ==================================================
+
+def log_error_row(source, message):
+    try:
+        with db() as con:
+            con.execute("""
+                INSERT INTO error_log(source, message, created)
+                VALUES (?, ?, ?)
+            """, (
+                str(source)[:60],
+                str(message)[:1500],
+                datetime.now().isoformat(timespec="seconds")
+            ))
+
+            con.execute("""
+                DELETE FROM error_log
+                WHERE id <= (SELECT MAX(id) FROM error_log) - 500
+            """)
+    except Exception as e:
+        print("log_error_row failed:", e)
+
+
+def show_error_log(chat_id):
+    clear_screen(chat_id)
+
+    with db() as con:
+        rows = con.execute("""
+            SELECT source, message, created FROM error_log
+            ORDER BY id DESC LIMIT 10
+        """).fetchall()
+
+    if not rows:
+        text = "🧾 <b>سجل الأخطاء</b>\n\nما فيه أخطاء مسجلة ✅"
+    else:
+        lines = ["🧾 <b>آخر الأخطاء</b>\n"]
+
+        for row in rows:
+            snippet = str(row["message"]).replace("\n", " ")[:140]
+            lines.append(
+                f"• {esc(row['created'][5:16])} — {esc(row['source'])}: {esc(snippet)}"
+            )
+
+        text = "\n".join(lines)
+
+    send_message(
+        chat_id,
+        text[:3900],
+        {"inline_keyboard": [
+            [{"text": "🗑 مسح السجل", "callback_data": "admin:errclear"}],
+            [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+# ==================================================
+# CLEANUP OF OLD DATA
+# ==================================================
+
+def cleanup_old_data():
+    now = datetime.now()
+
+    def days_ago(days):
+        return (now - timedelta(days=days)).isoformat(timespec="seconds")
+
+    counts = {}
+
+    with db() as con:
+        counts["سجل البحث"] = con.execute(
+            "DELETE FROM search_log WHERE created < ?", (days_ago(90),)
+        ).rowcount
+
+        counts["سجل الأخطاء"] = con.execute(
+            "DELETE FROM error_log WHERE created < ?", (days_ago(30),)
+        ).rowcount
+
+        counts["تذكيرات منتهية"] = con.execute(
+            "DELETE FROM reminders WHERE notified=1 AND release_date < ?",
+            ((date.today() - timedelta(days=30)).isoformat(),)
+        ).rowcount
+
+        counts["رسائل مجاب عليها"] = con.execute(
+            "DELETE FROM feedback WHERE status != 'new' AND created < ?",
+            (days_ago(180),)
+        ).rowcount
+
+        counts["مستخدمون حظروا البوت"] = con.execute(
+            "DELETE FROM bot_users WHERE blocked=1 AND last_seen < ?",
+            (days_ago(180),)
+        ).rowcount
+
+        counts["إعلانات منتهية"] = con.execute(
+            "DELETE FROM scheduled_broadcasts WHERE status != 'pending' AND run_at < ?",
+            (days_ago(30),)
+        ).rowcount
+
+    return counts
+
+# ==================================================
+# BROADCAST SEGMENTS
+# ==================================================
+
+BROADCAST_SEGMENTS = {
+    "all": "👥 كل المستخدمين",
+    "active": "🟢 النشطون (آخر 7 أيام)",
+    "idle": "😴 الخاملون (أكثر من 14 يوم)",
+    "trackers": "📍 اللي يتابعون مسلسلات",
+}
+
+
+def segment_user_ids(segment):
+    today = date.today()
+
+    with db() as con:
+        if segment == "active":
+            rows = con.execute("""
+                SELECT user_id FROM bot_users
+                WHERE blocked=0 AND substr(last_seen,1,10) >= ?
+            """, ((today - timedelta(days=7)).isoformat(),)).fetchall()
+        elif segment == "idle":
+            rows = con.execute("""
+                SELECT user_id FROM bot_users
+                WHERE blocked=0 AND substr(last_seen,1,10) < ?
+            """, ((today - timedelta(days=14)).isoformat(),)).fetchall()
+        elif segment == "trackers":
+            rows = con.execute("""
+                SELECT user_id FROM bot_users
+                WHERE blocked=0
+                AND user_id IN (SELECT DISTINCT user_id FROM series_progress)
+            """).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT user_id FROM bot_users WHERE blocked=0"
+            ).fetchall()
+
+    return [row["user_id"] for row in rows]
+
+
+def run_broadcast_to(admin_id, text, ids):
+    sent_count = 0
+    failed = 0
+    blocked_now = 0
+
+    for user_id in ids:
+        ok, code = telegram_raw("sendMessage", {
+            "chat_id": user_id,
+            "text": text,
+            "disable_web_page_preview": True
+        })
+
+        if ok:
+            sent_count += 1
+        else:
+            failed += 1
+
+            if code == 403:
+                blocked_now += 1
+
+                try:
+                    with db() as con:
+                        con.execute(
+                            "UPDATE bot_users SET blocked=1 WHERE user_id=?",
+                            (user_id,)
+                        )
+                except Exception as e:
+                    print("blocked update error:", e)
+
+        time.sleep(0.06)
+
+    telegram_raw("sendMessage", {
+        "chat_id": admin_id,
+        "text": (
+            "📢 انتهى إرسال الإعلان\n\n"
+            f"✅ وصل: {sent_count}\n"
+            f"❌ فشل: {failed}\n"
+            f"🚫 حظروا البوت: {blocked_now}"
+        )
+    })
+
+
+def show_broadcast_segments(chat_id):
+    draft = BROADCAST_DRAFT.get(chat_id)
+
+    if not draft:
+        send_message(chat_id, "ما فيه إعلان جاهز. ابدأ من «📢 إرسال إعلان».")
+        return
+
+    clear_screen(chat_id)
+
+    buttons = [
+        [{
+            "text": f"{label} ({len(segment_user_ids(key))})",
+            "callback_data": f"admin:seg:{key}"
+        }]
+        for key, label in BROADCAST_SEGMENTS.items()
+    ]
+
+    buttons.append([{"text": "❌ إلغاء", "callback_data": "admin:menu"}])
+
+    send_message(
+        chat_id,
+        "📢 <b>لمن تبغى ترسل الإعلان؟</b>",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_broadcast_preview(chat_id):
+    draft = BROADCAST_DRAFT.get(chat_id)
+
+    if not draft or not draft.get("segment"):
+        show_broadcast_segments(chat_id)
+        return
+
+    clear_screen(chat_id)
+
+    count = len(segment_user_ids(draft["segment"]))
+    label = BROADCAST_SEGMENTS.get(draft["segment"], "")
+
+    send_message(
+        chat_id,
+        "📢 <b>معاينة الإعلان:</b>\n\n"
+        f"{esc(draft['text'])}\n\n"
+        f"الفئة: {esc(label)}\n"
+        f"سيُرسل إلى {count} مستخدم.",
+        {"inline_keyboard": [
+            [{"text": "✅ أرسل الآن", "callback_data": "admin:bcsend"}],
+            [{"text": "🕒 جدولة لوقت لاحق", "callback_data": "admin:bcsched"}],
+            [{"text": "🔁 غيّر الفئة", "callback_data": "admin:bcseg"}],
+            [{"text": "❌ إلغاء", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+
+def show_schedule_options(chat_id):
+    if not BROADCAST_DRAFT.get(chat_id):
+        send_message(chat_id, "ما فيه إعلان جاهز للجدولة.")
+        return
+
+    clear_screen(chat_id)
+
+    buttons = [
+        [{"text": f"بعد {label}", "callback_data": f"admin:sch:{hours}"}]
+        for hours, label in [
+            (1, "ساعة"), (3, "3 ساعات"), (6, "6 ساعات"),
+            (12, "12 ساعة"), (24, "24 ساعة")
+        ]
+    ]
+
+    buttons.append([{"text": "⬅️ رجوع", "callback_data": "admin:seg:" + (
+        BROADCAST_DRAFT[chat_id].get("segment") or "all"
+    )}])
+
+    send_message(
+        chat_id,
+        "🕒 <b>متى ترسل الإعلان؟</b>\n\n"
+        "ملاحظة: إذا كان البوت نايم وقت الموعد، يُرسل أول ما يصحى.",
+        {"inline_keyboard": buttons}
+    )
+
+
+def schedule_draft(chat_id, hours):
+    draft = BROADCAST_DRAFT.pop(chat_id, None)
+
+    if not draft or not draft.get("segment"):
+        send_message(chat_id, "ما فيه إعلان جاهز للجدولة.")
+        return
+
+    run_at = (datetime.now() + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+    with db() as con:
+        con.execute("""
+            INSERT INTO scheduled_broadcasts(admin_id, text, segment, run_at, status)
+            VALUES (?, ?, ?, ?, 'pending')
+        """, (chat_id, draft["text"], draft["segment"], run_at))
+
+    schedule_backup(20)
+    clear_screen(chat_id)
+
+    send_message(
+        chat_id,
+        f"🕒 تمت الجدولة: يُرسل بعد حوالي {hours} ساعة.",
+        {"inline_keyboard": [
+            [{"text": "📋 الإعلانات المجدولة", "callback_data": "admin:schl"}],
+            [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+
+def run_due_broadcasts():
+    now = datetime.now().isoformat(timespec="seconds")
+
+    with db() as con:
+        rows = con.execute("""
+            SELECT id, admin_id, text, segment FROM scheduled_broadcasts
+            WHERE status='pending' AND run_at <= ?
+        """, (now,)).fetchall()
+
+    for row in rows:
+        with db() as con:
+            cursor = con.execute("""
+                UPDATE scheduled_broadcasts SET status='sent'
+                WHERE id=? AND status='pending'
+            """, (row["id"],))
+            claimed = cursor.rowcount == 1
+
+        if not claimed:
+            continue
+
+        ids = segment_user_ids(row["segment"])
+
+        threading.Thread(
+            target=run_broadcast_to,
+            args=(row["admin_id"], row["text"], ids),
+            daemon=True
+        ).start()
+
+
+def show_scheduled_list(chat_id):
+    clear_screen(chat_id)
+
+    with db() as con:
+        rows = con.execute("""
+            SELECT id, text, segment, run_at FROM scheduled_broadcasts
+            WHERE status='pending' ORDER BY run_at LIMIT 10
+        """).fetchall()
+
+    if not rows:
+        send_message(
+            chat_id,
+            "ما فيه إعلانات مجدولة.",
+            {"inline_keyboard": [[
+                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return
+
+    lines = ["🕒 <b>الإعلانات المجدولة</b>\n"]
+    buttons = []
+
+    for row in rows:
+        snippet = row["text"].replace("\n", " ")[:50]
+        label = BROADCAST_SEGMENTS.get(row["segment"], "")
+        lines.append(f"#{row['id']} · {esc(row['run_at'][5:16])} · {esc(label)}\n{esc(snippet)}\n")
+
+        buttons.append([{
+            "text": f"🗑 إلغاء #{row['id']}",
+            "callback_data": f"admin:schc:{row['id']}"
+        }])
+
+    buttons.append([{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}])
+
+    send_message(
+        chat_id,
+        "\n".join(lines)[:3900],
+        {"inline_keyboard": buttons}
+    )
+
+# ==================================================
+# QUICK ADD LINK FROM THE "MISSING LINKS" LIST
+# ==================================================
+
+def insert_custom_link(kind, title, year, url):
+    existing = (
+        find_movie_url(title, year)
+        if kind == "movie"
+        else find_series_url(title)
+    )
+
+    if existing:
+        return "exists"
+
+    try:
+        with db() as con:
+            con.execute("""
+                INSERT INTO custom_links(kind, title, year, url)
+                VALUES (?, ?, ?, ?)
+            """, (kind, title, year, url))
+    except sqlite3.IntegrityError:
+        return "exists"
+
+    return "added"
+
+
+def start_quick_add(chat_id, index):
+    candidates = QUICKADD_CANDIDATES.get(chat_id, [])
+
+    if index < 0 or index >= len(candidates):
+        send_message(chat_id, "القائمة تغيّرت، افتح الإحصائيات من جديد.")
+        return
+
+    kind, title, year = candidates[index]
+    year = year if kind == "movie" else ""
+
+    PENDING_ACTION[chat_id] = {
+        "type": "admin_quickadd",
+        "kind": kind,
+        "title": title,
+        "year": year
+    }
+
+    clear_screen(chat_id)
+
+    label = title + (f" ({year})" if year else "")
+
+    send_message(
+        chat_id,
+        f"➕ أرسل رابط قناة <b>{esc(label)}</b> فقط:",
+        {"inline_keyboard": [[
+            {"text": "❌ إلغاء", "callback_data": "admin:stats"}
+        ]]}
+    )
+
+
+def finish_quick_add(chat_id, pending, text):
+    url = normalize_telegram_link(text)
+
+    if not url:
+        send_message(
+            chat_id,
+            "أرسل @username أو رابط يبدأ بـ https://t.me/ (بدون مسافات):",
+            {"inline_keyboard": [[
+                {"text": "❌ إلغاء", "callback_data": "admin:stats"}
+            ]]}
+        )
+        return
+
+    PENDING_ACTION.pop(chat_id, None)
+
+    result = insert_custom_link(
+        pending["kind"], pending["title"], pending["year"], url
+    )
+
+    schedule_backup(20)
+    clear_screen(chat_id)
+
+    label = pending["title"] + (f" ({pending['year']})" if pending["year"] else "")
+    status = "✅ أضيف الرابط" if result == "added" else "⏭ موجود مسبقًا، ما تغيّر"
+
+    send_message(
+        chat_id,
+        f"{status}: {esc(label)}",
+        {"inline_keyboard": [
+            [{"text": "📊 رجوع للإحصائيات", "callback_data": "admin:stats"}],
+            [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
+        ]}
+    )
+
+# ==================================================
+# FEEDBACK INBOX
+# ==================================================
+
+FEEDBACK_DAILY_LIMIT = 5
+
+
+def start_feedback(chat_id):
+    SEARCH_MODE[chat_id] = False
+    PENDING_ACTION[chat_id] = {"type": "feedback"}
+    clear_screen(chat_id)
+
+    send_message(
+        chat_id,
+        "📩 <b>اقتراح / مشكلة</b>\n\n"
+        "اكتب رسالتك برسالة وحدة، وتوصل للإدارة مباشرة.",
+        {"inline_keyboard": [[
+            {"text": "❌ إلغاء", "callback_data": "main_menu"}
+        ]]}
+    )
+
+
+def save_feedback(chat_id, text):
+    today = date.today().isoformat()
+
+    with db() as con:
+        used = con.execute("""
+            SELECT COUNT(*) AS n FROM feedback
+            WHERE user_id=? AND substr(created,1,10)=?
+        """, (chat_id, today)).fetchone()["n"]
+
+    if used >= FEEDBACK_DAILY_LIMIT:
+        send_message(
+            chat_id,
+            "وصلت الحد اليومي للرسائل، جرّب بكرة 🙏",
+            {"inline_keyboard": [[
+                {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+            ]]}
+        )
+        return
+
+    with db() as con:
+        cursor = con.execute("""
+            INSERT INTO feedback(user_id, text, created, status)
+            VALUES (?, ?, ?, 'new')
+        """, (chat_id, text[:1000], datetime.now().isoformat(timespec="seconds")))
+        feedback_id = cursor.lastrowid
+
+    for admin_id in ADMIN_IDS:
+        telegram_raw("sendMessage", {
+            "chat_id": admin_id,
+            "text": f"📩 رسالة جديدة #{feedback_id}\nمن المستخدم: {chat_id}\n\n{text[:1000]}",
+            "reply_markup": {"inline_keyboard": [[
+                {"text": "💬 رد", "callback_data": f"admin:fbr:{feedback_id}"}
+            ]]}
+        })
+
+    clear_screen(chat_id)
+
+    send_message(
+        chat_id,
+        "✅ وصلت رسالتك للإدارة، وإذا احتجنا نرد عليك يوصلك الرد هنا.",
+        {"inline_keyboard": [[
+            {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
+        ]]}
+    )
+
+
+def show_feedback_inbox(chat_id):
+    clear_screen(chat_id)
+
+    with db() as con:
+        rows = con.execute("""
+            SELECT id, text FROM feedback
+            WHERE status='new' ORDER BY id DESC LIMIT 10
+        """).fetchall()
+
+    if not rows:
+        send_message(
+            chat_id,
+            "📥 ما فيه رسائل جديدة ✅",
+            {"inline_keyboard": [[
+                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return
+
+    buttons = [
+        [{
+            "text": f"#{row['id']} — {row['text'].replace(chr(10), ' ')[:35]}",
+            "callback_data": f"admin:fbv:{row['id']}"
+        }]
+        for row in rows
+    ]
+
+    buttons.append([{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}])
+
+    send_message(
+        chat_id,
+        "📥 <b>الرسائل الجديدة</b>",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_feedback_item(chat_id, feedback_id):
+    clear_screen(chat_id)
+
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM feedback WHERE id=?", (feedback_id,)
+        ).fetchone()
+
+    if not row:
+        send_message(chat_id, "الرسالة غير موجودة.")
+        return
+
+    send_message(
+        chat_id,
+        f"📩 <b>رسالة #{row['id']}</b>\n"
+        f"من المستخدم: {row['user_id']}\n"
+        f"{esc(row['created'][:16])}\n\n{esc(row['text'])}",
+        {"inline_keyboard": [
+            [{"text": "💬 رد", "callback_data": f"admin:fbr:{row['id']}"}],
+            [{"text": "✅ تمت (بدون رد)", "callback_data": f"admin:fbd:{row['id']}"}],
+            [{"text": "⬅️ الرسائل", "callback_data": "admin:fb"}]
+        ]}
+    )
+
+
+def start_admin_reply(chat_id, feedback_id):
+    with db() as con:
+        row = con.execute(
+            "SELECT id FROM feedback WHERE id=?", (feedback_id,)
+        ).fetchone()
+
+    if not row:
+        send_message(chat_id, "الرسالة غير موجودة.")
+        return
+
+    PENDING_ACTION[chat_id] = {"type": "admin_reply", "id": feedback_id}
+    clear_screen(chat_id)
+
+    send_message(
+        chat_id,
+        f"💬 اكتب ردك على الرسالة #{feedback_id}:",
+        {"inline_keyboard": [[
+            {"text": "❌ إلغاء", "callback_data": "admin:fb"}
+        ]]}
+    )
+
+
+def finish_admin_reply(chat_id, pending, text):
+    PENDING_ACTION.pop(chat_id, None)
+
+    with db() as con:
+        row = con.execute(
+            "SELECT user_id FROM feedback WHERE id=?", (pending["id"],)
+        ).fetchone()
+
+    if not row:
+        send_message(chat_id, "الرسالة غير موجودة.")
+        return
+
+    ok, code = telegram_raw("sendMessage", {
+        "chat_id": row["user_id"],
+        "text": f"📩 رد الإدارة على رسالتك:\n\n{text[:3000]}"
+    })
+
+    if ok:
+        with db() as con:
+            con.execute("""
+                UPDATE feedback SET status='replied', reply=? WHERE id=?
+            """, (text[:3000], pending["id"]))
+
+        message = f"✅ وصل ردك للمستخدم (رسالة #{pending['id']})."
+    else:
+        message = "❌ ما قدرت أرسل الرد (ممكن المستخدم حظر البوت)."
+
+    send_message(
+        chat_id,
+        message,
+        {"inline_keyboard": [[
+            {"text": "📥 الرسائل", "callback_data": "admin:fb"},
+            {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+        ]]}
+    )
+
+# ==================================================
+# ADMIN ROUTER (REPLACES THE PREVIOUS ONE)
+# ==================================================
+
+def handle_admin_more(chat_id, action, parts):
+    if handle_backup_actions(chat_id, action):
+        return True
+
+    number = parts[2] if len(parts) == 3 and parts[2].isdigit() else None
+
+    if action == "stats":
+        show_admin_stats(chat_id)
+        return True
+
+    if action == "bc":
+        PENDING_ACTION[chat_id] = {"type": "admin_broadcast"}
+        SEARCH_MODE[chat_id] = False
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            "📢 <b>إرسال إعلان</b>\n\n"
+            "اكتب نص الإعلان برسالة وحدة، وبعدها تختار الفئة وتشوف معاينة.",
+            {"inline_keyboard": [[
+                {"text": "❌ إلغاء", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return True
+
+    if action == "bcseg":
+        show_broadcast_segments(chat_id)
+        return True
+
+    if action == "seg" and len(parts) == 3 and parts[2] in BROADCAST_SEGMENTS:
+        draft = BROADCAST_DRAFT.get(chat_id)
+
+        if not draft:
+            send_message(chat_id, "ما فيه إعلان جاهز. ابدأ من «📢 إرسال إعلان».")
+            return True
+
+        draft["segment"] = parts[2]
+        show_broadcast_preview(chat_id)
+        return True
+
+    if action == "bcsend":
+        draft = BROADCAST_DRAFT.pop(chat_id, None)
+
+        if not draft or not draft.get("segment"):
+            send_message(chat_id, "ما فيه إعلان جاهز للإرسال.")
+            return True
+
+        ids = segment_user_ids(draft["segment"])
+
+        threading.Thread(
+            target=run_broadcast_to,
+            args=(chat_id, draft["text"], ids),
+            daemon=True
+        ).start()
+
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            f"⏳ بدأ إرسال الإعلان إلى {len(ids)} مستخدم.\n"
+            "راح يوصلك تقرير لما ينتهي.",
+            {"inline_keyboard": [[
+                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return True
+
+    if action == "bcsched":
+        show_schedule_options(chat_id)
+        return True
+
+    if action == "sch" and number:
+        schedule_draft(chat_id, int(number))
+        return True
+
+    if action == "schl":
+        show_scheduled_list(chat_id)
+        return True
+
+    if action == "schc" and number:
+        with db() as con:
+            con.execute("""
+                UPDATE scheduled_broadcasts SET status='cancelled'
+                WHERE id=? AND status='pending'
+            """, (int(number),))
+
+        show_scheduled_list(chat_id)
+        return True
+
+    if action == "q" and number:
+        start_quick_add(chat_id, int(number))
+        return True
+
+    if action == "fb":
+        show_feedback_inbox(chat_id)
+        return True
+
+    if action == "fbv" and number:
+        show_feedback_item(chat_id, int(number))
+        return True
+
+    if action == "fbr" and number:
+        start_admin_reply(chat_id, int(number))
+        return True
+
+    if action == "fbd" and number:
+        with db() as con:
+            con.execute(
+                "UPDATE feedback SET status='done' WHERE id=? AND status='new'",
+                (int(number),)
+            )
+
+        show_feedback_inbox(chat_id)
+        return True
+
+    if action == "errors":
+        show_error_log(chat_id)
+        return True
+
+    if action == "errclear":
+        with db() as con:
+            con.execute("DELETE FROM error_log")
+
+        show_error_log(chat_id)
+        return True
+
+    if action == "cleanup":
+        counts = cleanup_old_data()
+        lines = ["🧹 <b>تم تنظيف البيانات القديمة</b>\n"]
+        lines += [f"• {name}: {count}" for name, count in counts.items()]
+
+        clear_screen(chat_id)
+
+        send_message(
+            chat_id,
+            "\n".join(lines),
+            {"inline_keyboard": [[
+                {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+            ]]}
+        )
+        return True
+
+    return False
+
+# ==================================================
+# MESSAGE ROUTER (REPLACES THE PREVIOUS ONE)
+# ==================================================
+
+def handle_more_message(chat_id, text):
+    if text.startswith("/start "):
+        payload = text.split(" ", 1)[1].strip()
+
+        show_main_menu(chat_id)
+
+        if re.fullmatch(r"[mt]\d{1,9}", payload):
+            media_type = "movie" if payload[0] == "m" else "tv"
+            show_details(chat_id, media_type, int(payload[1:]), "search", 0)
+
+        return True
+
+    if text == "📩 اقتراح / مشكلة":
+        start_feedback(chat_id)
+        return True
+
+    pending = PENDING_ACTION.get(chat_id)
+
+    if not pending:
+        return False
+
+    kind = pending.get("type")
+
+    if kind in ("feedback", "admin_reply", "admin_quickadd", "admin_broadcast"):
+        if text in menu_button_texts() or text.startswith("/"):
+            PENDING_ACTION.pop(chat_id, None)
+            return False
+
+    if kind == "feedback":
+        PENDING_ACTION.pop(chat_id, None)
+        save_feedback(chat_id, text)
+        return True
+
+    if kind in ("admin_reply", "admin_quickadd", "admin_broadcast"):
+        if not is_admin(chat_id):
+            PENDING_ACTION.pop(chat_id, None)
+            return False
+
+        if kind == "admin_reply":
+            finish_admin_reply(chat_id, pending, text)
+            return True
+
+        if kind == "admin_quickadd":
+            finish_quick_add(chat_id, pending, text)
+            return True
+
+        PENDING_ACTION.pop(chat_id, None)
+        BROADCAST_DRAFT[chat_id] = {"text": text[:3500], "segment": None}
+        show_broadcast_segments(chat_id)
+        return True
+
+    return False
+
+# ==================================================
+# BACKGROUND LOOP (SCHEDULED BROADCASTS + DAILY CLEANUP)
+# ==================================================
+
+def background_loop():
+    time.sleep(30)
+    last_cleanup = 0
+
+    while True:
+        try:
+            run_due_broadcasts()
+        except Exception as e:
+            print("Scheduled broadcast error:", e)
+
+        if time.time() - last_cleanup > 86400:
+            try:
+                cleanup_old_data()
+            except Exception as e:
+                print("Cleanup error:", e)
+
+            last_cleanup = time.time()
+
+        time.sleep(60)
+
+
+if BOT_TOKEN:
+    threading.Thread(target=background_loop, daemon=True).start()
 
 
 # ==================================================
@@ -5328,27 +6351,14 @@ def webhook():
             return jsonify({"ok": False}), 403
 
     update = request.get_json(silent=True) or {}
-    user_id = track_user(update)
 
-    try:
-        if user_id:
-            try:
-                deliver_due_reminders(user_id)
-            except Exception as reminder_error:
-                print("Reminder error:", reminder_error)
+    if already_seen(update):
+        return jsonify({"ok": True})
 
-        if "callback_query" in update:
-            handle_callback(update["callback_query"])
-
-        elif "message" in update:
-            if update["message"].get("document"):
-                handle_document(update["message"])
-            else:
-                handle_message(update["message"])
-
-    except Exception as e:
-        print("Update error:", e)
-        report_error("Update", f"{e}\n{traceback.format_exc()[-500:]}")
+    if ASYNC_UPDATES:
+        UPDATE_POOL.submit(process_update, update)
+    else:
+        process_update(update)
 
     return jsonify({"ok": True})
 
