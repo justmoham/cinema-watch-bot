@@ -1734,12 +1734,23 @@ def parse_admin_lines(text):
             errors.append(f"اسم العمل فاضي: {line[:40]}")
             continue
 
-        if (
-            not url.startswith("https://t.me/")
-            or " " in url
-            or url.count("http") != 1
-        ):
-            errors.append(f"الرابط لازم يبدأ بـ https://t.me/ : {line[:40]}")
+        # قبول رابط تيليجرام أو اسم المستخدم بصيغة @username أو username
+        if url.startswith("@"):
+            username = url[1:]
+            if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                errors.append(f"يوزر تيليجرام غير صالح: {line[:40]}")
+                continue
+            url = f"https://t.me/{username}"
+
+        elif not url.startswith("https://t.me/"):
+            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", url):
+                url = f"https://t.me/{url}"
+            else:
+                errors.append(f"الرابط أو يوزر تيليجرام غير صالح: {line[:40]}")
+                continue
+
+        if " " in url or url.count("http") != 1:
+            errors.append(f"الرابط غير صالح: {line[:40]}")
             continue
 
         kind = "tv"
