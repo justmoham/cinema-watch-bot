@@ -230,8 +230,9 @@ def telegram(method, data=None):
     try:
         with urllib.request.urlopen(req, timeout=25) as response:
             return json.loads(response.read().decode("utf-8"))
-    except Exception as e:
-        print("Telegram error:", e)
+    except Exception:
+        # Never print request URLs: Telegram API URLs contain the bot token.
+        print(f"Telegram API request failed ({method}).")
         return {}
 
 
@@ -5138,8 +5139,11 @@ def process_update(update):
                     handle_message(update["message"])
 
         except Exception as e:
-            print("Update error:", e)
-            report_error("Update", f"{e}\n{traceback.format_exc()[-500:]}")
+            # Keep exception details out of logs/Telegram alerts; upstream URLs
+            # may contain API credentials. The exception class is safe to log.
+            safe_error = type(e).__name__
+            print("Update processing failed:", safe_error)
+            report_error("Update", safe_error)
 
 # ==================================================
 # ERROR LOG
@@ -6017,10 +6021,23 @@ def handle_callback(callback):
     callback_id = callback.get("id")
     data = callback.get("data", "")
     message = callback.get("message", {})
-    chat_id = message.get("chat", {}).get("id")
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+    actor_id = (callback.get("from") or {}).get("id")
 
     if not chat_id:
         answer_callback(callback_id)
+        return
+
+    # The bot's state is keyed by private chat ID. Ignore group callbacks to
+    # prevent one group member from taking over another member's pending flow.
+    if chat.get("type") != "private":
+        answer_callback(callback_id, "استخدم البوت في المحادثة الخاصة.")
+        return
+
+    # Authorize admin callbacks by the actual Telegram user, not callback data.
+    if data.startswith("admin:") and actor_id not in ADMIN_IDS:
+        answer_callback(callback_id, "هذه الميزة للأدمن فقط.")
         return
 
     # إذا العمل ما له رابط مشاهدة، اعرض تنبيه.
@@ -6236,10 +6253,22 @@ def handle_callback(callback):
 # ==================================================
 
 def handle_message(message):
-    chat_id = message.get("chat", {}).get("id")
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+    sender_id = (message.get("from") or {}).get("id")
     text = message.get("text", "")
 
     if not chat_id or not text:
+        return
+
+    # Private-chat-only: conversation state is keyed by chat_id, which equals
+    # the user ID in private chats. This prevents shared group-session hijacks.
+    if chat.get("type") != "private" or sender_id != chat_id:
+        return
+
+    # Explicit actor check for the administrative entry point.
+    if text.split(" ", 1)[0].split("@", 1)[0] == "/admin" and sender_id not in ADMIN_IDS:
+        send_message(chat_id, "هذه الميزة للأدمن فقط.")
         return
 
     if text == "/start":
@@ -6363,8 +6392,28 @@ def webhook():
         return jsonify({"ok": False, "error": "json_required"}), 415
 
     update = request.get_json(silent=True)
-    if not isinstance(update, dict) or "update_id" not in update:
+    if not isinstance(update, dict):
         return jsonify({"ok": False, "error": "invalid_update"}), 400
+
+    update_id = update.get("update_id")
+    if type(update_id) is not int or update_id < 0:
+        return jsonify({"ok": False, "error": "invalid_update_id"}), 400
+
+    # This bot's interactive state is private-chat scoped. Ignore group/channel
+    # updates rather than allowing shared chat_id state to cross users.
+    message = update.get("message")
+    callback = update.get("callback_query")
+    if isinstance(message, dict):
+        chat = message.get("chat") or {}
+        if chat.get("type") != "private" or message.get("from", {}).get("id") != chat.get("id"):
+            return jsonify({"ok": True})
+    elif isinstance(callback, dict):
+        callback_message = callback.get("message") or {}
+        chat = callback_message.get("chat") or {}
+        if chat.get("type") != "private" or (callback.get("from") or {}).get("id") != chat.get("id"):
+            return jsonify({"ok": True})
+    else:
+        return jsonify({"ok": True})
 
     if ASYNC_UPDATES:
         # Reserve capacity first; do not mark updates as seen if we cannot accept them.
