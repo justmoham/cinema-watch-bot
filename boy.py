@@ -1589,6 +1589,27 @@ def init_extra_db():
                 PRIMARY KEY(user_id, tv_id)
             )
         """)
+        
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_world_announcements (
+                media_type TEXT NOT NULL,
+                title_norm TEXT NOT NULL,
+                year TEXT DEFAULT '',
+                world_key TEXT DEFAULT '',
+                tmdb_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(media_type, title_norm, year)
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS admin_world_selection (
+                admin_id INTEGER NOT NULL,
+                world_key TEXT NOT NULL,
+                item_index INTEGER NOT NULL,
+                PRIMARY KEY(admin_id, world_key, item_index)
+            )
+        """)
 
 
 init_extra_db()
@@ -1729,7 +1750,9 @@ def show_admin_menu(chat_id):
             [{"text": "🧾 سجل الأخطاء", "callback_data": "admin:errors"}],
             [{"text": "🧹 تنظيف البيانات القديمة", "callback_data": "admin:cleanup"}],
             [{"text": "➕ إضافة روابط مشاهدة", "callback_data": "admin:add"}],
-            [{"text": "📋 الروابط المضافة", "callback_data": "admin:list"}],
+            [{"text": "📣 إعلام فيلم/مسلسل 🔥", "callback_data": "admin:announce"}],
+            [{"text": "🌍 إعلام إضافة عالم", "callback_data": "admin:worlds"}],
+            [{"text": "📋 الروابط المضافة", "callback_data": "admin:list:0"}],
             [{"text": "🏠 الرئيسية", "callback_data": "main_menu"}]
         ]}
     )
@@ -2042,39 +2065,345 @@ def process_admin_links(chat_id, text):
     )
 
 
-def show_admin_links(chat_id):
-    clear_screen(chat_id)
+def show_admin_links(chat_id, page=0):
+    if not is_admin(chat_id):
+        return
+
+    per_page = 20
+    page = max(0, int(page or 0))
 
     with db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) AS n FROM custom_links"
+        ).fetchone()["n"]
+
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, total_pages - 1)
+
         rows = con.execute("""
-            SELECT id, kind, title, year FROM custom_links
-            ORDER BY id DESC LIMIT 20
-        """).fetchall()
+            SELECT id, kind, title, year
+            FROM custom_links
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+        """, (per_page, page * per_page)).fetchall()
 
     buttons = []
-
     for row in rows:
         icon = "🎬" if row["kind"] == "movie" else "📺"
         year = f" ({row['year']})" if row["year"] else ""
-
         buttons.append([{
-            "text": f"🗑 {icon} {row['title'][:32]}{year}",
-            "callback_data": f"admin:del:{row['id']}"
+            "text": f"🗑 {icon} {row['title'][:32]}{year}"[:60],
+            "callback_data": f"admin:del:{row['id']}:{page}"
         }])
+
+    navigation = []
+    if page > 0:
+        navigation.append({
+            "text": "⬅️ السابق",
+            "callback_data": f"admin:list:{page - 1}"
+        })
+    if page < total_pages - 1:
+        navigation.append({
+            "text": "التالي ➡️",
+            "callback_data": f"admin:list:{page + 1}"
+        })
+    if navigation:
+        buttons.append(navigation)
 
     buttons.append([
         {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"},
         {"text": "🏠 الرئيسية", "callback_data": "main_menu"}
     ])
 
-    text = (
-        "📋 <b>الروابط المضافة من لوحة الأدمن</b>\n\n"
-        "اضغط على أي عمل لحذف رابطه:"
-        if rows
-        else "ما فيه روابط مضافة من لوحة الأدمن حتى الآن."
+    clear_screen(chat_id)
+    body = (
+        f"📋 <b>كل روابط الأعمال المضافة</b>\n\n"
+        f"الإجمالي: {total}\n"
+        f"الصفحة: {page + 1} من {total_pages}\n\n"
+        "اضغط على العمل لحذف رابطه:"
+        if rows else
+        "ما فيه روابط مضافة من لوحة الأدمن حتى الآن."
+    )
+    send_message(chat_id, body, {"inline_keyboard": buttons})
+
+
+def _record_admin_world_announcement(kind, title, year="", world_key="", tmdb_id=None):
+    """Persist an announced work so world completion survives restarts."""
+    with db() as con:
+        con.execute("""
+            INSERT OR IGNORE INTO admin_world_announcements
+                (media_type, title_norm, year, world_key, tmdb_id)
+            VALUES (?, ?, ?, ?, ?)
+        """, (kind, norm_title(title), str(year or ""), str(world_key or ""), tmdb_id))
+
+
+def _find_tmdb_item_id(kind, title, year=""):
+    params = {"query": title, "include_adult": "false", "page": 1}
+    if year:
+        params["year" if kind == "movie" else "first_air_date_year"] = year
+    result = tmdb(f"/search/{kind}", params) or {}
+    wanted = norm_title(title)
+    for item in result.get("results", []):
+        if norm_title(get_title(item, kind)) == wanted:
+            found_year = get_year(item, kind)
+            if not year or str(found_year) == str(year):
+                return int(item["id"])
+    return None
+
+
+def show_admin_announce_prompt(chat_id):
+    PENDING_ACTION[chat_id] = {"type": "admin_announce"}
+    SEARCH_MODE[chat_id] = False
+    clear_screen(chat_id)
+    send_message(
+        chat_id,
+        "📣 <b>إعلام فيلم أو مسلسل</b>\\n\\n"
+        "أرسل النوع ثم الاسم، والسنة اختيارية:\\n\\n"
+        "<code>فيلم: Clayface (2026)</code>\\n"
+        "<code>مسلسل: Hannibal (2013)</code>\\n\\n"
+        "سيتم نشر بطاقة TMDB في القناة، بدون إضافة رابط مشاهدة وهمي.",
+        {"inline_keyboard": [[
+            {"text": "❌ إلغاء", "callback_data": "admin:menu"}
+        ]]}
     )
 
-    send_message(chat_id, text, {"inline_keyboard": buttons})
+
+def process_admin_announcement(chat_id, text):
+    match = re.fullmatch(
+        r"\s*(فيلم|مسلسل)\s*:\s*(.+?)\s*",
+        str(text or ""),
+        re.IGNORECASE
+    )
+    if not match:
+        send_message(
+            chat_id,
+            "❌ الصيغة غير صحيحة.\\n"
+            "مثال: <code>فيلم: Clayface (2026)</code>"
+        )
+        return
+
+    kind = "movie" if match.group(1) == "فيلم" else "tv"
+    title = match.group(2).strip()
+    year_match = re.search(r"\((19\d{2}|20\d{2})\)\s*$", title)
+    year = year_match.group(1) if year_match else ""
+    if year_match:
+        title = title[:year_match.start()].strip()
+
+    if not title or len(title) > 150:
+        send_message(chat_id, "❌ اسم العمل غير صالح.")
+        return
+
+    send_message(chat_id, "⏳ أبحث عن العمل في TMDB وأجهز بطاقة الإعلان...")
+    result = publish_work_to_channel(kind, title, year)
+
+    messages = {
+        "published": "✅ تم نشر بطاقة العمل في القناة.",
+        "already_published": "⏭ هذا العمل سبق نشره في القناة.",
+        "disabled": "❌ النشر غير مفعّل. تحقق من PUBLISH_CHANNEL_ID.",
+        "not_found": "❌ لم أجد تطابقًا مطابقًا للاسم والسنة في TMDB.",
+        "tmdb_error": "❌ تعذر جلب تفاصيل العمل من TMDB.",
+        "no_poster": "❌ لا يوجد بوستر متاح لهذا العمل.",
+        "publish_error": "❌ فشل نشر البطاقة. راجع سجل الأخطاء."
+    }
+    if result in ("published", "already_published"):
+        item_id = _find_tmdb_item_id(kind, title, year)
+        _record_admin_world_announcement(kind, title, year, "", item_id)
+    send_message(chat_id, messages.get(result, "❌ لم تكتمل عملية النشر."))
+
+
+def _world_item_is_present(world_key, item):
+    label, kind, search_title, year = item
+    candidates = {norm_title(label), norm_title(search_title)}
+    with db() as con:
+        rows = con.execute("""
+            SELECT title, year FROM custom_links
+            WHERE kind=? AND (year=? OR year='' OR ?='')
+        """, (kind, str(year or ""), str(year or ""))).fetchall()
+        for row in rows:
+            if norm_title(row["title"]) in candidates:
+                return True
+
+        for candidate in candidates:
+            row = con.execute("""
+                SELECT 1 FROM admin_world_announcements
+                WHERE media_type=? AND title_norm=? AND (year=? OR year='')
+                LIMIT 1
+            """, (kind, candidate, str(year or ""))).fetchone()
+            if row:
+                return True
+    return False
+
+
+def _world_selection(chat_id, world_key):
+    with db() as con:
+        rows = con.execute("""
+            SELECT item_index FROM admin_world_selection
+            WHERE admin_id=? AND world_key=?
+            ORDER BY item_index
+        """, (int(chat_id), world_key)).fetchall()
+    return {int(row["item_index"]) for row in rows}
+
+
+def show_admin_worlds(chat_id):
+    if not is_admin(chat_id):
+        return
+    clear_screen(chat_id)
+    buttons = [
+        [{"text": coll["name"], "callback_data": f"admin:world:{key}:0"}]
+        for key, coll in COLLECTIONS.items()
+    ]
+    buttons.append([{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}])
+    send_message(
+        chat_id,
+        "🌍 <b>مكتب العوالم</b>\\n\\n"
+        "اختر عالمًا لفحص الأعمال الموجودة والناقصة. "
+        "هذه اللوحة خاصة بالأدمن فقط.",
+        {"inline_keyboard": buttons}
+    )
+
+
+def show_admin_world(chat_id, world_key, page=0):
+    if not is_admin(chat_id):
+        return
+    coll = COLLECTIONS.get(world_key)
+    if not coll:
+        show_admin_worlds(chat_id)
+        return
+
+    items = coll["items"]
+    per_page = 10
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    page = max(0, min(int(page or 0), total_pages - 1))
+    selected = _world_selection(chat_id, world_key)
+
+    present = [i for i, item in enumerate(items) if _world_item_is_present(world_key, item)]
+    missing = [i for i in range(len(items)) if i not in set(present)]
+    buttons = []
+
+    for idx in range(page * per_page, min((page + 1) * per_page, len(items))):
+        label, kind, search_title, year = items[idx]
+        year_text = f" ({year})" if year else ""
+        if idx in present:
+            prefix = "✅"
+            text = f"{prefix} {label}{year_text} — موجود"
+        else:
+            prefix = "☑️" if idx in selected else "⬜"
+            text = f"{prefix} {label}{year_text}"
+        buttons.append([{
+            "text": text[:60],
+            "callback_data": f"admin:worldtoggle:{world_key}:{idx}:{page}"
+        }])
+
+    nav = []
+    if page:
+        nav.append({"text": "⬅️ السابق", "callback_data": f"admin:world:{world_key}:{page-1}"})
+    if page < total_pages - 1:
+        nav.append({"text": "التالي ➡️", "callback_data": f"admin:world:{world_key}:{page+1}"})
+    if nav:
+        buttons.append(nav)
+
+    buttons.append([{
+        "text": f"📣 إعلان المحدد ({len(selected)})",
+        "callback_data": f"admin:worldpublish:{world_key}"
+    }])
+    buttons.append([
+        {"text": "⬅️ العوالم", "callback_data": "admin:worlds"},
+        {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+    ])
+
+    percent = round((len(present) / max(1, len(items))) * 100)
+    clear_screen(chat_id)
+    send_message(
+        chat_id,
+        f"{coll['name']}\\n\\n"
+        f"📚 إجمالي الأعمال في القائمة: {len(items)}\\n"
+        f"✅ الموجودة/المعلن عنها: {len(present)}\\n"
+        f"⏳ المتبقية: {len(missing)}\\n"
+        f"📊 الاكتمال: {percent}%\\n"
+        f"☑️ المحدد للإعلان: {len(selected)}\\n\\n"
+        f"الصفحة {page + 1} من {total_pages}. اضغط على العمل الناقص لتحديده أو إلغاء تحديده.",
+        {"inline_keyboard": buttons}
+    )
+
+
+def toggle_admin_world_item(chat_id, world_key, index, page):
+    coll = COLLECTIONS.get(world_key)
+    if not coll or index < 0 or index >= len(coll["items"]):
+        show_admin_world(chat_id, world_key, page)
+        return
+    if _world_item_is_present(world_key, coll["items"][index]):
+        show_admin_world(chat_id, world_key, page)
+        return
+
+    with db() as con:
+        exists = con.execute("""
+            SELECT 1 FROM admin_world_selection
+            WHERE admin_id=? AND world_key=? AND item_index=?
+        """, (int(chat_id), world_key, index)).fetchone()
+        if exists:
+            con.execute("""
+                DELETE FROM admin_world_selection
+                WHERE admin_id=? AND world_key=? AND item_index=?
+            """, (int(chat_id), world_key, index))
+        else:
+            con.execute("""
+                INSERT OR IGNORE INTO admin_world_selection(admin_id, world_key, item_index)
+                VALUES (?, ?, ?)
+            """, (int(chat_id), world_key, index))
+    show_admin_world(chat_id, world_key, page)
+
+
+def publish_admin_world_selection(chat_id, world_key):
+    coll = COLLECTIONS.get(world_key)
+    if not coll:
+        show_admin_worlds(chat_id)
+        return
+
+    selected = sorted(_world_selection(chat_id, world_key))
+    if not selected:
+        send_message(chat_id, "حدد عملًا ناقصًا واحدًا على الأقل أولًا.")
+        return
+
+    send_message(chat_id, f"⏳ بدأت نشر {len(selected)} عملًا محددًا من {coll['name']}...")
+    results = {"published": 0, "already_published": 0, "failed": 0}
+    completed = []
+
+    for index in selected:
+        if index < 0 or index >= len(coll["items"]):
+            continue
+        label, kind, search_title, year = coll["items"][index]
+        if _world_item_is_present(world_key, coll["items"][index]):
+            completed.append(index)
+            continue
+
+        status = publish_work_to_channel(kind, search_title, year)
+        if status in ("published", "already_published"):
+            tmdb_id = _find_tmdb_item_id(kind, search_title, year)
+            _record_admin_world_announcement(kind, search_title, year, world_key, tmdb_id)
+            results[status] += 1
+            completed.append(index)
+        else:
+            results["failed"] += 1
+
+    with db() as con:
+        for index in completed:
+            con.execute("""
+                DELETE FROM admin_world_selection
+                WHERE admin_id=? AND world_key=? AND item_index=?
+            """, (int(chat_id), world_key, index))
+
+    send_message(
+        chat_id,
+        "📣 <b>نتيجة إعلان العالم</b>\\n\\n"
+        f"✅ نُشر الآن: {results['published']}\\n"
+        f"⏭ سبق نشره: {results['already_published']}\\n"
+        f"❌ تعذر نشره: {results['failed']}",
+        {"inline_keyboard": [[
+            {"text": "🌍 العودة للعالم", "callback_data": f"admin:world:{world_key}:0"}
+        ], [
+            {"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}
+        ]]}
+    )
 
 
 def handle_admin_callback(chat_id, parts):
@@ -2089,6 +2418,55 @@ def handle_admin_callback(chat_id, parts):
 
     if action == "menu":
         show_admin_menu(chat_id)
+        return
+
+    if action == "announce":
+        show_admin_announce_prompt(chat_id)
+        return
+
+    if action == "worlds":
+        show_admin_worlds(chat_id)
+        return
+
+    if action == "world" and len(parts) >= 4:
+        page = int(parts[3]) if parts[3].isdigit() else 0
+        show_admin_world(chat_id, parts[2], page)
+        return
+
+    if action == "worldtoggle" and len(parts) == 5:
+        if parts[3].isdigit() and parts[4].isdigit():
+            toggle_admin_world_item(chat_id, parts[2], int(parts[3]), int(parts[4]))
+        return
+
+    if action == "worldpublish" and len(parts) == 3:
+        coll = COLLECTIONS.get(parts[2])
+        selected = sorted(_world_selection(chat_id, parts[2]))
+        if not coll or not selected:
+            send_message(chat_id, "ما فيه أعمال محددة للنشر.")
+            return
+        names = [
+            coll["items"][i][0]
+            for i in selected
+            if 0 <= i < len(coll["items"])
+        ]
+        clear_screen(chat_id)
+        send_message(
+            chat_id,
+            "⚠️ <b>تأكيد نشر العالم</b>\n\n"
+            f"سيتم نشر {len(names)} عملًا في القناة:\n"
+            + "\n".join(f"• {esc(name)}" for name in names[:25])
+            + ("\n… وبقية الأعمال المحددة." if len(names) > 25 else "")
+            + "\n\nهل تؤكد النشر؟",
+            {"inline_keyboard": [
+                [{"text": "✅ تأكيد النشر", "callback_data": f"admin:worldconfirm:{parts[2]}"}],
+                [{"text": "↩️ رجوع", "callback_data": f"admin:world:{parts[2]}:0"}],
+                [{"text": "🛠 لوحة الأدمن", "callback_data": "admin:menu"}]
+            ]}
+        )
+        return
+
+    if action == "worldconfirm" and len(parts) == 3:
+        publish_admin_world_selection(chat_id, parts[2])
         return
 
     if action == "add":
@@ -2106,10 +2484,12 @@ def handle_admin_callback(chat_id, parts):
         return
 
     if action == "list":
-        show_admin_links(chat_id)
+        page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+        show_admin_links(chat_id, page)
         return
 
-    if action == "del" and len(parts) == 3 and parts[2].isdigit():
+    if action == "del" and len(parts) in (3, 4) and parts[2].isdigit():
+        page = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() else 0
         with db() as con:
             con.execute(
                 "DELETE FROM custom_links WHERE id=?",
@@ -2117,7 +2497,7 @@ def handle_admin_callback(chat_id, parts):
             )
 
         schedule_backup(20)
-        show_admin_links(chat_id)
+        show_admin_links(chat_id, page)
         return
 
 # ==================================================
@@ -3502,6 +3882,14 @@ def handle_extra_message(chat_id, text):
         return True
 
     pending = PENDING_ACTION.get(chat_id)
+
+    if pending and pending.get("type") == "admin_announce":
+        PENDING_ACTION.pop(chat_id, None)
+        if not is_admin(chat_id):
+            send_message(chat_id, "هذه الميزة للأدمن فقط.")
+            return True
+        process_admin_announcement(chat_id, text)
+        return True
 
     if pending and pending.get("type") == "admin_add":
         if text in menu_button_texts():
